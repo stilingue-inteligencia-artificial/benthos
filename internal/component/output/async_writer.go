@@ -66,6 +66,7 @@ type AsyncWriter struct {
 
 	startOnce     sync.Once
 	shutSig       *shutdown.Signaller
+	reconnectMut  sync.Mutex
 	reconnectedAt time.Time
 }
 
@@ -262,7 +263,9 @@ func (w *AsyncWriter) loop() {
 			// If our writer says it is not connected.
 			if errors.Is(err, component.ErrNotConnected) && (!ignoreOutputConnectionErrors() || w.reconnectionTimeout()) {
 				latency, err = connectLoop(payload)
+				w.reconnectMut.Lock()
 				w.reconnectedAt = time.Now()
+				w.reconnectMut.Unlock()
 			} else if err != nil {
 				mError.Incr(1)
 			}
@@ -302,6 +305,9 @@ func (w *AsyncWriter) loop() {
 }
 
 func (w *AsyncWriter) reconnectionTimeout() bool {
+	w.reconnectMut.Lock()
+	defer w.reconnectMut.Unlock()
+
 	reconnectTimeout := os.Getenv("BENTHOS_RECONNECT_TIMEOUT")
 	if reconnectTimeout == "" {
 		reconnectTimeout = "5m"

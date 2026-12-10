@@ -48,6 +48,17 @@ func TestExcludeFilter(t *testing.T) {
 			},
 		},
 		{
+			name: "wildcard filter",
+			inputMeta: map[string]any{
+				"foo": "foo1",
+				"bar": "bar1",
+			},
+			outputMeta: map[string]any{},
+			conf: ExcludeFilterConfig{
+				ExcludePrefixes: []string{"foo", "*"},
+			},
+		},
+		{
 			name: "empty filter",
 			inputMeta: map[string]any{
 				"foo": "foo1",

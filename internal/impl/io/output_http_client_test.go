@@ -24,7 +24,36 @@ import (
 	"github.com/redpanda-data/benthos/v4/internal/manager/mock"
 	"github.com/redpanda-data/benthos/v4/internal/message"
 	"github.com/redpanda-data/benthos/v4/internal/transaction"
+	"github.com/redpanda-data/benthos/v4/public/service"
 )
+
+func TestHTTPClientParallelBatch(t *testing.T) {
+	var count atomic.Int32
+	bothStarted := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if count.Add(1) == 2 {
+			close(bothStarted)
+		}
+		select {
+		case <-bothStarted:
+			w.WriteHeader(http.StatusNoContent)
+		case <-time.After(5 * time.Second):
+			http.Error(w, "requests were not parallel", http.StatusInternalServerError)
+		}
+	}))
+	defer ts.Close()
+
+	conf, err := httpClientOutputSpec().ParseYAML(fmt.Sprintf("url: %s\nparallel: true\nretries: 0\n", ts.URL), nil)
+	require.NoError(t, err)
+	writer, err := newHTTPClientOutputFromParsed(conf, service.MockResources())
+	require.NoError(t, err)
+	defer writer.Close(t.Context())
+	require.NoError(t, writer.WriteBatch(t.Context(), service.MessageBatch{
+		service.NewMessage([]byte("one")),
+		service.NewMessage([]byte("two")),
+	}))
+	require.EqualValues(t, 2, count.Load())
+}
 
 func parseYAMLOutputConf(t testing.TB, formatStr string, args ...any) (conf output.Config) {
 	t.Helper()

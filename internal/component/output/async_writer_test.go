@@ -80,6 +80,34 @@ func (w *writerCantSend) Close(context.Context) error { return nil }
 
 //------------------------------------------------------------------------------
 
+func TestAsyncWriterIgnoreConnectionErrors(t *testing.T) {
+	t.Setenv("BENTHOS_IGNORE_OUTPUT_CONN_ERRORS", "true")
+	t.Setenv("BENTHOS_RECONNECT_TIMEOUT", "5m")
+
+	w, err := NewAsyncWriter("foo", 1, false, writerCantConnect{}, component.NoopObservability())
+	require.NoError(t, err)
+	msgChan := make(chan message.Transaction)
+	require.NoError(t, w.Consume(msgChan))
+	w.TriggerStartConsuming()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := make(chan error, 1)
+	select {
+	case msgChan <- message.NewTransaction(message.QuickBatch([][]byte{[]byte("test")}), results):
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-results:
+		require.ErrorIs(t, err, component.ErrNotConnected)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	w.TriggerCloseNow()
+	require.NoError(t, w.WaitForClose(ctx))
+}
+
 func TestAsyncWriterCantConnect(t *testing.T) {
 	t.Parallel()
 
