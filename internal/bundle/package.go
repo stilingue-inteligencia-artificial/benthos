@@ -20,6 +20,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/internal/bloblang"
 	"github.com/redpanda-data/benthos/v4/internal/bloblang/query"
+	"github.com/redpanda-data/benthos/v4/internal/component"
 	"github.com/redpanda-data/benthos/v4/internal/component/buffer"
 	"github.com/redpanda-data/benthos/v4/internal/component/cache"
 	"github.com/redpanda-data/benthos/v4/internal/component/input"
@@ -47,8 +48,15 @@ type NewManagement interface {
 
 	EngineVersion() string
 
+	// Strict reports whether the engine is configured for strict error handling,
+	// where a processing error is terminal for the affected message unless
+	// recovered by wrapping the fallible step within a try_catch or retry
+	// processor.
+	Strict() bool
+
 	Path() []string
 	Label() string
+	StreamID() string
 
 	Metrics() metrics.Type
 	Logger() log.Modular
@@ -99,6 +107,11 @@ type NewManagement interface {
 	GetGeneric(key any) (any, bool)
 	GetOrSetGeneric(key, value any) (actual any, loaded bool)
 	SetGeneric(key, value any)
+
+	ProbeCustomResource(typeName, label string) bool
+	GetCustomResource(typeName, label string) (any, bool)
+
+	ConnectionTest(ctx context.Context) (component.ConnectionTestResults, error)
 }
 
 type componentErr struct {

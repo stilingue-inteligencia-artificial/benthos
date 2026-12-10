@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package httpclient
 
@@ -12,14 +12,17 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/codes"
+
 	"github.com/redpanda-data/benthos/v4/internal/old/util/throttle"
 	"github.com/redpanda-data/benthos/v4/internal/tracing/v2"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 // Client is a component able to send and receive Benthos messages over HTTP.
@@ -99,7 +102,7 @@ func NewClientFromOldConfig(conf OldConfig, mgr *service.Resources, opts ...Requ
 	}
 
 	if conf.ProxyURL != "" {
-		proxyURL, err := url.Parse(conf.ProxyURL)
+		proxyURL, err := redact.ParseURL(conf.ProxyURL)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse proxy_url string: %v", err)
 		}
@@ -211,28 +214,39 @@ func (h *Client) waitForAccess(ctx context.Context) bool {
 	}
 }
 
+// ExtractHeaderMeta sets response header values as metadata on the provided
+// message according to the configured metadata extraction filter. It is a no-op
+// when no extraction filter is configured or when header is nil, and is shared
+// by both the successful response path and the error response path so that
+// configured headers (e.g. Retry-After on a 429) are extracted regardless of
+// the response status code.
+func (h *Client) ExtractHeaderMeta(p *service.Message, header http.Header) {
+	if h.metaExtractFilter.IsEmpty() {
+		return
+	}
+	for k, values := range header {
+		normalisedHeader := strings.ToLower(k)
+		if len(values) > 0 && h.metaExtractFilter.Match(normalisedHeader) {
+			if len(values) == 1 {
+				p.MetaSetMut(normalisedHeader, values[0])
+			} else {
+				metaVal := make([]any, 0, len(values))
+				for _, v := range values {
+					metaVal = append(metaVal, v)
+				}
+				p.MetaSetMut(normalisedHeader, metaVal)
+			}
+		}
+	}
+}
+
 // ResponseToBatch attempts to parse an HTTP response into a 2D slice of bytes.
 func (h *Client) ResponseToBatch(res *http.Response) (service.MessageBatch, error) {
 	var resMsg service.MessageBatch
 
 	annotatePart := func(p *service.Message) {
 		p.MetaSetMut("http_status_code", res.StatusCode)
-		if !h.metaExtractFilter.IsEmpty() {
-			for k, values := range res.Header {
-				normalisedHeader := strings.ToLower(k)
-				if len(values) > 0 && h.metaExtractFilter.Match(normalisedHeader) {
-					if len(values) == 1 {
-						p.MetaSetMut(normalisedHeader, values[0])
-					} else {
-						metaVal := make([]any, 0, len(values))
-						for _, v := range values {
-							metaVal = append(metaVal, v)
-						}
-						p.MetaSetMut(normalisedHeader, metaVal)
-					}
-				}
-			}
-		}
+		h.ExtractHeaderMeta(p, res.Header)
 	}
 
 	if res.Body == nil {
@@ -329,6 +343,21 @@ func (h *Client) checkStatus(code int) (succeeded bool, retStrat retryStrategy) 
 
 var errTimedOut = errors.New("timed out waiting for next request")
 
+// errorType extracts a semantic error type from an error for tracing.
+func errorType(err error) string {
+	var hErr ErrUnexpectedHTTPRes
+	if errors.As(err, &hErr) {
+		return strconv.Itoa(hErr.Code)
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "request_error"
+}
+
 // SendToResponse attempts to create an HTTP request from a provided message,
 // performs it, and then returns the *http.Response, allowing the raw response
 // to be consumed.
@@ -344,10 +373,8 @@ func (h *Client) SendToResponse(ctx context.Context, sendMsg service.MessageBatc
 	}
 	logErr := func(e error) {
 		for _, s := range spans {
-			s.LogKV(
-				"event", "error",
-				"type", e.Error(),
-			)
+			s.SetTag("error.type", errorType(e))
+			s.SetStatus(codes.Error, e.Error())
 		}
 	}
 
@@ -356,10 +383,28 @@ func (h *Client) SendToResponse(ctx context.Context, sendMsg service.MessageBatc
 		logErr(err)
 		return nil, err
 	}
+
+	for _, s := range spans {
+		s.SetTag("http.request.method", req.Method)
+		s.SetTag("url.full", redact.URL(req.URL))
+		s.SetTag("server.address", req.URL.Hostname())
+		if req.URL.Port() != "" {
+			if port, err := strconv.Atoi(req.URL.Port()); err == nil {
+				s.SetTagInt("server.port", port)
+			}
+		}
+		s.SetTag("network.protocol.version", req.Proto)
+		s.SetTag("url.scheme", req.URL.Scheme)
+
+		if userAgent := req.Header.Get("User-Agent"); userAgent != "" {
+			s.SetTag("user_agent.original", userAgent)
+		}
+	}
+
 	// Make sure we log the actual request URL
 	defer func() {
-		if err != nil {
-			err = fmt.Errorf("%s: %w", req.URL, err)
+		if err != nil && req != nil {
+			err = fmt.Errorf("%s: %w", redact.URL(req.URL), err)
 		}
 	}()
 
@@ -374,8 +419,12 @@ func (h *Client) SendToResponse(ctx context.Context, sendMsg service.MessageBatc
 	numRetries := h.numRetries
 
 	startedAt := time.Now()
-	if res, err = h.client.Do(req.WithContext(ctx)); err == nil {
+	if res, err = h.do(req.WithContext(ctx)); err == nil {
 		h.incrCode(res.StatusCode)
+		for _, s := range spans {
+			s.SetTagInt("http.response.status_code", res.StatusCode)
+		}
+
 		if resolved, retryStrat := h.checkStatus(res.StatusCode); !resolved {
 			rateLimited = retryStrat == retryBackoff
 			if retryStrat == noRetry {
@@ -392,9 +441,9 @@ func (h *Client) SendToResponse(ctx context.Context, sendMsg service.MessageBatc
 	i, j := 0, numRetries
 	for i < j && err != nil {
 		logErr(err)
-		if req, err = h.reqCreator.Create(sendMsg); err != nil {
-			continue
-		}
+		// A retry that fails to create its request counts as an attempt and is
+		// backed off, as the failure might be transient.
+		i++
 		if rateLimited {
 			if !h.retryThrottle.ExponentialRetryWithContext(ctx) {
 				if ctx.Err() != nil {
@@ -410,17 +459,29 @@ func (h *Client) SendToResponse(ctx context.Context, sendMsg service.MessageBatc
 				return nil, errTimedOut
 			}
 		}
+		rateLimited = false
+
+		prevErr := err
+		if req, err = h.reqCreator.Create(sendMsg); err != nil {
+			err = fmt.Errorf("%w, after the previous attempt failed: %w", err, prevErr)
+			continue
+		}
 		if !h.waitForAccess(ctx) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			return nil, errTimedOut
 		}
-		rateLimited = false
+		for _, s := range spans {
+			s.SetTagInt("http.request.resend_count", i)
+		}
 
 		startedAt = time.Now()
-		if res, err = h.client.Do(req.WithContext(ctx)); err == nil {
+		if res, err = h.do(req.WithContext(ctx)); err == nil {
 			h.incrCode(res.StatusCode)
+			for _, s := range spans {
+				s.SetTagInt("http.response.status_code", res.StatusCode)
+			}
 			if resolved, retryStrat := h.checkStatus(res.StatusCode); !resolved {
 				rateLimited = retryStrat == retryBackoff
 				if retryStrat == noRetry {
@@ -433,14 +494,27 @@ func (h *Client) SendToResponse(ctx context.Context, sendMsg service.MessageBatc
 			}
 		}
 		h.mLatency.Timing(time.Since(startedAt).Nanoseconds())
-		i++
 	}
 	if err != nil {
 		logErr(err)
 		return nil, err
 	}
 
+	// Set success status on spans
+	for _, s := range spans {
+		s.SetStatus(codes.Ok, "")
+	}
+
 	h.retryThrottle.Reset()
+	return res, nil
+}
+
+// do performs req and redacts credentials of the request URL from any error.
+func (h *Client) do(req *http.Request) (*http.Response, error) {
+	res, err := h.client.Do(req)
+	if err != nil {
+		return res, redact.Error(err, redact.Conns(req.URL.String()))
+	}
 	return res, nil
 }
 
@@ -449,7 +523,7 @@ func unexpectedErr(res *http.Response) error {
 	if err != nil {
 		return err
 	}
-	return ErrUnexpectedHTTPRes{Code: res.StatusCode, S: res.Status, Body: body}
+	return ErrUnexpectedHTTPRes{Code: res.StatusCode, S: res.Status, Body: body, Header: res.Header}
 }
 
 // Send creates an HTTP request from the client config, a provided message to be

@@ -174,19 +174,19 @@ root.baz = this.baz`,
 	}
 
 	for i, test := range tests {
-		test := test
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			if test.inputOrdering == nil {
 				test.inputOrdering = [][]string{}
 			}
-			confStr := fmt.Sprintf(`
+			var confStr strings.Builder
+			fmt.Fprintf(&confStr, `
 workflow:
   order: %v
   branches:
 `, gabs.Wrap(test.inputOrdering).String())
 
 			for j, mappings := range test.branches {
-				confStr += fmt.Sprintf(`
+				fmt.Fprintf(&confStr, `
     %v:
       request_map: |
         %v
@@ -201,7 +201,7 @@ workflow:
 				)
 			}
 
-			conf, err := testutil.ProcessorFromYAML(confStr)
+			conf, err := testutil.ProcessorFromYAML(confStr.String())
 			require.NoError(t, err)
 
 			p, err := mock.NewManager().NewProcessor(conf)
@@ -396,11 +396,13 @@ func TestWorkflows(t *testing.T) {
 				msg(`{"meta":{"workflow":{"apply":["2"]}},"baz":2}`),
 				msg(`{"meta":{"workflow":{"skipped":["0"]}},"bar":3}`),
 				msg(`{"meta":{"workflow":{"succeeded":["1"]}},"baz":9}`),
+				msg(`{"bar":3,"baz":2,"meta":{"workflow":{"apply":["1","2"],"failed":{"0":"request mapping failed: failed assignment (line 1): field ` + "`this.foo`" + `: value is null"},"skipped":["1","2"]}}}`),
 			},
 			output: []mockMsg{
 				msg(`{"baz":2,"buz":4,"meta":{"workflow":{"previous":{"apply":["2"]},"skipped":["0","1"],"succeeded":["2"]}}}`),
 				msg(`{"bar":3,"baz":8,"buz":10,"meta":{"workflow":{"previous":{"skipped":["0"]},"skipped":["0"],"succeeded":["1","2"]}}}`),
 				msg(`{"baz":9,"buz":11,"meta":{"workflow":{"failed":{"0":"request mapping failed: failed assignment (line 1): field ` + "`this.foo`" + `: value is null"},"previous":{"succeeded":["1"]},"skipped":["1"],"succeeded":["2"]}}}`),
+				msg(`{"bar":3,"baz":8,"buz":10,"meta":{"workflow":{"previous":{"apply":["1","2"],"failed":{"0":"request mapping failed: failed assignment (line 1): field ` + "`this.foo`" + `: value is null"},"skipped":["1","2"]},"skipped":["0"],"succeeded":["1","2"]}}}`),
 			},
 		},
 		{
@@ -462,19 +464,19 @@ root.name_upper = this.name.uppercase()`,
 	}
 
 	for i, test := range tests {
-		test := test
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			if test.order == nil {
 				test.order = [][]string{}
 			}
-			confStr := fmt.Sprintf(`
+			var confStr strings.Builder
+			fmt.Fprintf(&confStr, `
 workflow:
   order: %v
   branches:
 `, gabs.Wrap(test.order).String())
 
 			for j, mappings := range test.branches {
-				confStr += fmt.Sprintf(`
+				fmt.Fprintf(&confStr, `
     %v:
       request_map: |
         %v
@@ -491,7 +493,7 @@ workflow:
 				)
 			}
 
-			conf, err := testutil.ProcessorFromYAML(confStr)
+			conf, err := testutil.ProcessorFromYAML(confStr.String())
 			require.NoError(t, err)
 
 			p, err := mock.NewManager().NewProcessor(conf)
@@ -682,7 +684,6 @@ func TestWorkflowsWithResources(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		test := test
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			var branchNames []string
 			for _, b := range test.branches {
@@ -768,7 +769,7 @@ workflow:
 `, gabs.Wrap(branchNames).String()))
 	require.NoError(t, err)
 
-	for loops := 0; loops < 10; loops++ {
+	for range 10 {
 		mgr := newMockProcProvider(t, quickTestBranches(t, branches...))
 		p, err := mgr.NewProcessor(conf)
 		require.NoError(t, err)
@@ -776,13 +777,11 @@ workflow:
 		startChan := make(chan struct{})
 		wg := sync.WaitGroup{}
 
-		for i := 0; i < 10; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+		for range 10 {
+			wg.Go(func() {
 				<-startChan
 
-				for j := 0; j < 100; j++ {
+				for range 100 {
 					var parts [][]byte
 					for _, input := range input {
 						parts = append(parts, []byte(input))
@@ -797,7 +796,7 @@ workflow:
 					}
 					assert.Equal(t, output, actual)
 				}
-			}()
+			})
 		}
 
 		close(startChan)
@@ -956,7 +955,6 @@ func TestWorkflowsWithOrderResources(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		test := test
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			if test.order == nil {
 				test.order = [][]string{}
@@ -1042,13 +1040,13 @@ workflow:
 	assert.Equal(t, `{"content":"waddup","id":"HELLO WORLD","meta":{"workflow":{"succeeded":["fooproc"]}}}`, outValue)
 	assert.Equal(t, map[string][]service.TracingEvent{
 		"barproc": {
-			{Type: "CONSUME", Content: "{\"id\":\"hello world\",\"content\":\"waddup\"}", Meta: map[string]interface{}{}},
-			{Type: "PRODUCE", Content: "{\"content\":\"waddup\",\"id\":\"HELLO WORLD\",\"meta\":{\"workflow\":{\"succeeded\":[\"fooproc\"]}}}", Meta: map[string]interface{}{}},
+			{Type: "CONSUME", Content: "{\"id\":\"hello world\",\"content\":\"waddup\"}", Meta: map[string]any{}},
+			{Type: "PRODUCE", Content: "{\"content\":\"waddup\",\"id\":\"HELLO WORLD\",\"meta\":{\"workflow\":{\"succeeded\":[\"fooproc\"]}}}", Meta: map[string]any{}},
 		},
 		"fooproc": {},
 		"innerproc": {
-			{Type: "CONSUME", Content: "hello world", Meta: map[string]interface{}{}},
-			{Type: "PRODUCE", Content: "{\"id\":\"HELLO WORLD\"}", Meta: map[string]interface{}{}},
+			{Type: "CONSUME", Content: "hello world", Meta: map[string]any{}},
+			{Type: "PRODUCE", Content: "{\"id\":\"HELLO WORLD\"}", Meta: map[string]any{}},
 		},
 	}, tracer.ProcessorEvents())
 }

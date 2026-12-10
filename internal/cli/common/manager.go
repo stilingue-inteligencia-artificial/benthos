@@ -65,6 +65,9 @@ func CreateManager(
 		err = fmt.Errorf("failed to connect to metrics aggregator: %w", err)
 		return
 	}
+	if cliOpts.TeeMetrics != nil {
+		stats = stats.WithRawTee(cliOpts.TeeMetrics)
+	}
 
 	// Create our tracer type.
 	if trac, err = cliOpts.Environment.TracersInit(conf.Tracer, tmpMgr); err != nil {
@@ -98,6 +101,7 @@ func CreateManager(
 	mgrOpts = append([]manager.OptFunc{
 		manager.OptSetAPIReg(httpServer),
 		manager.OptSetEngineVersion(cliOpts.Version),
+		manager.OptSetStrict(conf.ErrorHandling.Strict),
 		manager.OptSetStreamHTTPNamespacing(c.Bool("prefix-stream-endpoints")),
 		manager.OptSetLogger(logger),
 		manager.OptSetMetrics(stats),
@@ -197,10 +201,7 @@ func RunManagerUntilStopped(
 		// than the deadline (by 10%, capped at one second).
 		dlTriggersBy := time.Until(dl)
 
-		earlierBy := dlTriggersBy / 10
-		if earlierBy > time.Second {
-			earlierBy = time.Second
-		}
+		earlierBy := min(dlTriggersBy/10, time.Second)
 		deadLineTrigger = time.After(dlTriggersBy - earlierBy)
 	}
 

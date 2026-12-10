@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package query
 
@@ -10,6 +10,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/ascii85"
 	"encoding/base64"
@@ -39,11 +40,12 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/redpanda-data/benthos/v4/internal/value"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"bytes", "",
+		"bytes", "Marshals a value into a byte array",
 	).InCategory(
 		MethodCategoryCoercion,
 		"Marshal a value into a byte array. If the value is already a byte array it is unchanged.",
@@ -64,7 +66,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"capitalize", "",
+		"capitalize", "Converts a string to title case with Unicode letter mapping",
 	).InCategory(
 		MethodCategoryStrings,
 		"Converts the first letter of each word in a string to uppercase (title case). Useful for formatting names, titles, and headings.",
@@ -96,7 +98,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"encode", "",
+		"encode", "Encodes a string or byte array according to a chosen scheme",
 	).InCategory(
 		MethodCategoryEncoding,
 		"Encodes a string or byte array target according to a chosen scheme and returns a string result. Available schemes are: `base64`, `base64url` https://rfc-editor.org/rfc/rfc4648.html[(RFC 4648 with padding characters)], `base64rawurl` https://rfc-editor.org/rfc/rfc4648.html[(RFC 4648 without padding characters)], `hex`, `ascii85`.",
@@ -202,7 +204,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"decode", "",
+		"decode", "Decodes an encoded string according to a chosen scheme",
 	).InCategory(
 		MethodCategoryEncoding,
 		"Decodes an encoded string target according to a chosen scheme and returns the result as a byte array. When mapping the result to a JSON field the value should be cast to a string using the method `string`, or encoded using the method `encode`, otherwise it will be base64 encoded by default.\n\nAvailable schemes are: `base64`, `base64url` https://rfc-editor.org/rfc/rfc4648.html[(RFC 4648 with padding characters)], `base64rawurl` https://rfc-editor.org/rfc/rfc4648.html[(RFC 4648 without padding characters)], `hex`, `ascii85`.",
@@ -288,7 +290,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"encrypt_aes", "",
+		"encrypt_aes", "Encrypts a string or byte array using AES encryption",
 	).InCategory(
 		MethodCategoryEncoding,
 		"Encrypts a string or byte array target according to a chosen AES encryption method and returns a string result. The algorithms require a key and an initialization vector / nonce. Available schemes are: `ctr`, `gcm`, `ofb`, `cbc`.",
@@ -395,7 +397,7 @@ root.encrypted = this.value.encrypt_aes("ctr", $key, $vector).encode("hex")`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"decrypt_aes", "",
+		"decrypt_aes", "Decrypts an AES-encrypted string or byte array",
 	).InCategory(
 		MethodCategoryEncoding,
 		"Decrypts an encrypted string or byte array target according to a chosen AES encryption method and returns the result as a byte array. The algorithms require a key and an initialization vector / nonce. Available schemes are: `ctr`, `gcm`, `ofb`, `cbc`.",
@@ -503,7 +505,7 @@ root.decrypted = this.value.decode("hex").decrypt_aes("ctr", $key, $vector).stri
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"escape_html", "",
+		"escape_html", "Escapes HTML special characters",
 	).InCategory(
 		MethodCategoryStrings,
 		"Escapes special HTML characters (`<`, `>`, `&`, `'`, `\"`) to make a string safe for HTML output. Use when embedding untrusted text in HTML to prevent XSS vulnerabilities.",
@@ -529,7 +531,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"index_of", "",
+		"index_of", "Returns the index of the first occurrence of a substring",
 	).InCategory(
 		MethodCategoryStrings,
 		"Finds the position of a substring within a string. Returns the zero-based index of the first occurrence, or -1 if not found. Useful for searching and string manipulation.",
@@ -565,7 +567,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"unescape_html", "",
+		"unescape_html", "Converts HTML entities back to their original characters",
 	).InCategory(
 		MethodCategoryStrings,
 		"Converts HTML entities back to their original characters. Handles named entities (`&amp;`, `&lt;`), decimal (`&#225;`), and hexadecimal (`&xE1;`) formats. Use for processing HTML content or decoding HTML-escaped data.",
@@ -591,7 +593,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"escape_url_query", "",
+		"escape_url_query", "Escapes a string for use in URL query parameters",
 	).InCategory(
 		MethodCategoryStrings,
 		"Encodes a string for safe use in URL query parameters. Converts spaces to `+` and special characters to percent-encoded values. Use when building URLs with dynamic query parameters.",
@@ -617,7 +619,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"unescape_url_query", "",
+		"unescape_url_query", "Unescapes URL query parameter encoding",
 	).InCategory(
 		MethodCategoryStrings,
 		"Decodes URL query parameter encoding, converting `+` to spaces and percent-encoded characters to their original values. Use for parsing URL query parameters.",
@@ -643,7 +645,59 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"filepath_join", "",
+		"escape_url_path", "Escapes a string for use in URL paths",
+	).InCategory(
+		MethodCategoryStrings,
+		"Encodes a string for safe use in URL path segments using percent-encoding. Unlike `escape_url_query`, spaces are encoded as `%20` instead of `+`. Use when building URL paths with dynamic segments.",
+		NewExampleSpec("",
+			`root.escaped = this.value.escape_url_path()`,
+			`{"value":"foo & bar"}`,
+			`{"escaped":"foo%20&%20bar"}`,
+		),
+		NewExampleSpec("",
+			`root.url = "https://example.com/docs/" + this.path.escape_url_path()`,
+			`{"path":"my document.pdf"}`,
+			`{"url":"https://example.com/docs/my%20document.pdf"}`,
+		),
+	),
+	func(*ParsedParams) (simpleMethod, error) {
+		return stringMethod(func(s string) (any, error) {
+			return url.PathEscape(s), nil
+		}), nil
+	},
+)
+
+//------------------------------------------------------------------------------
+
+var _ = registerSimpleMethod(
+	NewMethodSpec(
+		"unescape_url_path", "Unescapes URL path encoding",
+	).InCategory(
+		MethodCategoryStrings,
+		"Decodes URL path percent-encoding, converting `%20` to spaces and other percent-encoded characters to their original values. Use for parsing URL path segments.",
+		NewExampleSpec("",
+			`root.unescaped = this.value.unescape_url_path()`,
+			`{"value":"foo%20&%20bar"}`,
+			`{"unescaped":"foo & bar"}`,
+		),
+		NewExampleSpec("",
+			`root.filename = this.path.unescape_url_path()`,
+			`{"path":"my%20document.pdf"}`,
+			`{"filename":"my document.pdf"}`,
+		),
+	),
+	func(*ParsedParams) (simpleMethod, error) {
+		return stringMethod(func(s string) (any, error) {
+			return url.PathUnescape(s)
+		}), nil
+	},
+)
+
+//------------------------------------------------------------------------------
+
+var _ = registerSimpleMethod(
+	NewMethodSpec(
+		"filepath_join", "Joins filepath components into a single path",
 	).InCategory(
 		MethodCategoryStrings,
 		"Combines an array of path components into a single OS-specific file path using the correct separator (`/` on Unix, `\\` on Windows). Use for constructing file paths from components.",
@@ -674,7 +728,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"filepath_split", "",
+		"filepath_split", "Splits a filepath into directory and filename components",
 	).InCategory(
 		MethodCategoryStrings,
 		"Separates a file path into directory and filename components, returning a two-element array `[directory, filename]`. Use for extracting the filename or directory from a full path.",
@@ -698,7 +752,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"format", "",
+		"format", "Formats a value using a specified format string",
 	).InCategory(
 		MethodCategoryStrings,
 		"Formats a string using Go's printf-style formatting with the string as the format template. Supports all Go format verbs (`%s`, `%d`, `%v`, etc.). Use for building formatted strings from dynamic values.",
@@ -724,7 +778,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"has_prefix", "",
+		"has_prefix", "Tests if a string starts with a specified prefix",
 	).InCategory(
 		MethodCategoryStrings,
 		"Tests if a string starts with a specified prefix. Returns `true` if the string begins with the prefix, `false` otherwise. Use for conditional logic based on string patterns.",
@@ -757,7 +811,7 @@ root.t2 = this.v2.has_prefix("foo")`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"has_suffix", "",
+		"has_suffix", "Tests if a string ends with a specified suffix",
 	).InCategory(
 		MethodCategoryStrings,
 		"Tests if a string ends with a specified suffix. Returns `true` if the string ends with the suffix, `false` otherwise. Use for filtering or routing based on file extensions or string patterns.",
@@ -790,13 +844,13 @@ root.t2 = this.v2.has_suffix("foo")`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"hash", "",
+		"hash", "Hashes a string or byte array using a specified algorithm",
 	).InCategory(
 		MethodCategoryEncoding,
 		`
 Hashes a string or byte array according to a chosen algorithm and returns the result as a byte array. When mapping the result to a JSON field the value should be cast to a string using the method `+"xref:guides:bloblang/methods.adoc#string[`string`], or encoded using the method xref:guides:bloblang/methods.adoc#encode[`encode`]"+`, otherwise it will be base64 encoded by default.
 
-Available algorithms are: `+"`hmac_sha1`, `hmac_sha256`, `hmac_sha512`, `md5`, `sha1`, `sha256`, `sha512`, `xxhash64`, `crc32`, `fnv32`"+`.
+Available algorithms are: `+"`hmac_sha1`, `hmac_sha256`, `hmac_sha512`, `md5`, `sha1`, `sha256`, `sha512`, `sha3_256`, `sha3_512`, `xxhash64`, `crc32`, `fnv32`"+`.
 
 The following algorithms require a key, which is specified as a second argument: `+"`hmac_sha1`, `hmac_sha256`, `hmac_sha512`"+`.`,
 		NewExampleSpec("",
@@ -812,7 +866,7 @@ root.h2 = this.value.hash(algorithm: "crc32", polynomial: "Koopman").encode("hex
 			`{"h1":"c99465aa","h2":"df373d3c"}`,
 		),
 	).
-		Param(ParamString("algorithm", "The hasing algorithm to use.")).
+		Param(ParamString("algorithm", "The hashing algorithm to use.")).
 		Param(ParamString("key", "An optional key to use.").Optional()).
 		Param(ParamString("polynomial", "An optional polynomial key to use when selecting the `crc32` algorithm, otherwise ignored. Options are `IEEE` (default), `Castagnoli` and `Koopman`").Default("IEEE")),
 	func(args *ParsedParams) (simpleMethod, error) {
@@ -885,6 +939,18 @@ root.h2 = this.value.hash(algorithm: "crc32", polynomial: "Koopman").encode("hex
 				_, _ = hasher.Write(b)
 				return hasher.Sum(nil), nil
 			}
+		case "sha3_256":
+			hashFn = func(b []byte) ([]byte, error) {
+				hasher := sha3.New256()
+				_, _ = hasher.Write(b)
+				return hasher.Sum(nil), nil
+			}
+		case "sha3_512":
+			hashFn = func(b []byte) ([]byte, error) {
+				hasher := sha3.New512()
+				_, _ = hasher.Write(b)
+				return hasher.Sum(nil), nil
+			}
 		case "xxhash64":
 			hashFn = func(b []byte) ([]byte, error) {
 				h := xxhash.New64()
@@ -936,7 +1002,7 @@ root.h2 = this.value.hash(algorithm: "crc32", polynomial: "Koopman").encode("hex
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"uuid_v5", "",
+		"uuid_v5", "Generates a version 5 UUID from a namespace and name",
 	).InCategory(
 		MethodCategoryEncoding,
 		`
@@ -993,7 +1059,7 @@ Returns UUID version 5 for the given string.`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"join", "",
+		"join", "Joins an array of strings with an optional delimiter",
 	).InCategory(
 		MethodCategoryObjectAndArray,
 		"Concatenates an array of strings into a single string with an optional delimiter between elements. Use for building CSV strings, URLs, or combining text fragments.",
@@ -1042,7 +1108,7 @@ root.joined_numbers = this.numbers.map_each(this.string()).join(",")`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"uppercase", "",
+		"uppercase", "Converts all letters in a string to uppercase",
 	).InCategory(
 		MethodCategoryStrings,
 		"Converts all letters in a string to uppercase. Use for case-insensitive comparisons or formatting output.",
@@ -1075,7 +1141,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"lowercase", "",
+		"lowercase", "Converts all letters in a string to lowercase",
 	).InCategory(
 		MethodCategoryStrings,
 		"Converts all letters in a string to lowercase. Use for case-insensitive comparisons, normalization, or formatting output.",
@@ -1108,7 +1174,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"parse_csv", "",
+		"parse_csv", "Parses CSV data into an array",
 	).InCategory(
 		MethodCategoryParsing,
 		"Attempts to parse a string into an array of objects by following the CSV format described in RFC 4180.",
@@ -1206,11 +1272,7 @@ func parseCSVMethod(args *ParsedParams) (simpleMethod, error) {
 		} else {
 			records = make([]any, 0, len(strRecords))
 			for _, rec := range strRecords {
-				genericSlice := make([]any, len(rec))
-				for i, v := range rec {
-					genericSlice[i] = v
-				}
-				records = append(records, genericSlice)
+				records = append(records, toAnySlice(rec))
 			}
 		}
 
@@ -1222,7 +1284,105 @@ func parseCSVMethod(args *ParsedParams) (simpleMethod, error) {
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"parse_json", "",
+		"parse_logfmt", "Parses logfmt formatted data into an object",
+	).InCategory(
+		MethodCategoryParsing,
+		"Attempts to parse a logfmt encoded string into an object. A logfmt string contains key=value pairs separated by spaces, where values can optionally be quoted.",
+		NewExampleSpec("",
+			`root = this.msg.parse_logfmt()`,
+			`{"msg":"level=info msg=\"hello world\" dur=1.5s"}`,
+			`{"dur":"1.5s","level":"info","msg":"hello world"}`,
+		),
+	),
+	func(*ParsedParams) (simpleMethod, error) {
+		return stringMethod(func(s string) (any, error) {
+			return parseLogfmt(s)
+		}), nil
+	},
+)
+
+func parseLogfmt(s string) (any, error) {
+	result := map[string]any{}
+	i := 0
+	for i < len(s) {
+		// Skip whitespace
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+
+		// Parse key
+		keyStart := i
+		for i < len(s) && s[i] != '=' && s[i] != ' ' && s[i] != '\t' {
+			i++
+		}
+		key := s[keyStart:i]
+		if key == "" {
+			i++
+			continue
+		}
+
+		if i >= len(s) || s[i] != '=' {
+			// Key without value (boolean true)
+			result[key] = true
+			continue
+		}
+		i++ // skip '='
+
+		// Parse value
+		if i < len(s) && s[i] == '"' {
+			// Quoted value
+			i++ // skip opening quote
+			var val strings.Builder
+			for i < len(s) && s[i] != '"' {
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+					switch s[i] {
+					case '"', '\\', '/':
+						val.WriteByte(s[i])
+					case 'n':
+						val.WriteByte('\n')
+					case 'r':
+						val.WriteByte('\r')
+					case 't':
+						val.WriteByte('\t')
+					case 'b':
+						val.WriteByte('\b')
+					case 'f':
+						val.WriteByte('\f')
+					default:
+						val.WriteByte('\\')
+						val.WriteByte(s[i])
+					}
+				} else {
+					val.WriteByte(s[i])
+				}
+				i++
+			}
+			if i >= len(s) {
+				return nil, fmt.Errorf("logfmt: unterminated quoted value for key %q", key)
+			}
+			i++ // skip closing quote
+			result[key] = val.String()
+		} else {
+			// Unquoted value
+			valStart := i
+			for i < len(s) && s[i] != ' ' && s[i] != '\t' {
+				i++
+			}
+			result[key] = s[valStart:i]
+		}
+	}
+	return result, nil
+}
+
+//------------------------------------------------------------------------------
+
+var _ = registerSimpleMethod(
+	NewMethodSpec(
+		"parse_json", "Parses a JSON string into a structured value",
 	).Param(
 		ParamBool("use_number", "An optional flag that when set makes parsing numbers as json.Number instead of the default float64.").Optional(),
 	).InCategory(
@@ -1233,10 +1393,10 @@ var _ = registerSimpleMethod(
 			`{"doc":"{\"foo\":\"bar\"}"}`,
 			`{"doc":{"foo":"bar"}}`,
 		),
-		NewExampleSpec("",
-			`root.doc = this.doc.parse_json(use_number: true)`,
-			`{"doc":"{\"foo\":\"11380878173205700000000000000000000000000000000\"}"}`,
-			`{"doc":{"foo":"11380878173205700000000000000000000000000000000"}}`,
+		NewExampleSpec("Set `use_number` to `true` to keep the full precision of large numbers. Without it, numbers are parsed as `float64` values, so this example would output `1.13808781732057e+46`.",
+			`root.doc = this.doc.parse_json(use_number: true).foo.string()`,
+			`{"doc":"{\"foo\":11380878173205700000000000000000000000000000000}"}`,
+			`{"doc":"11380878173205700000000000000000000000000000000"}`,
 		),
 	),
 	func(args *ParsedParams) (simpleMethod, error) {
@@ -1269,7 +1429,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"parse_yaml", "",
+		"parse_yaml", "Parses a YAML string into a structured value",
 	).InCategory(
 		MethodCategoryParsing,
 		"Attempts to parse a string as a single YAML document and returns the result.",
@@ -1301,7 +1461,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"format_yaml", "",
+		"format_yaml", "Formats a value as a YAML string",
 	).InCategory(
 		MethodCategoryParsing,
 		"Serializes a target value into a YAML byte array.",
@@ -1326,7 +1486,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"format_json", "",
+		"format_json", "Formats a value as a JSON string",
 	).InCategory(
 		MethodCategoryParsing,
 		"Serializes a target value into a pretty-printed JSON byte array (with 4 space indentation by default).",
@@ -1446,7 +1606,7 @@ var _ = registerSimpleMethod(
 	),
 	func(*ParsedParams) (simpleMethod, error) {
 		return stringMethod(func(data string) (any, error) {
-			urlParsed, err := url.Parse(data)
+			urlParsed, err := redact.ParseURL(data)
 			if err != nil {
 				return nil, err
 			}
@@ -1478,7 +1638,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"reverse", "",
+		"reverse", "Reverses the order of characters in a string",
 	).InCategory(
 		MethodCategoryStrings,
 		"Reverses the order of characters in a string. Unicode-aware for proper handling of multi-byte characters. Use for creating palindrome checks or reversing text data.",
@@ -1519,7 +1679,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"quote", "",
+		"quote", "Wraps a string in double quotes and escapes special characters",
 	).InCategory(
 		MethodCategoryStrings,
 		"Wraps a string in double quotes and escapes special characters (newlines, tabs, etc.) using Go escape sequences. Use for generating string literals or preparing strings for JSON-like formats.",
@@ -1545,7 +1705,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"unquote", "",
+		"unquote", "Removes surrounding quotes and interprets escape sequences",
 	).InCategory(
 		MethodCategoryStrings,
 		"Removes surrounding quotes and interprets escape sequences (`\\n`, `\\t`, etc.) to their literal characters. Use for parsing quoted string literals.",
@@ -1580,7 +1740,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"replace_all", "",
+		"replace_all", "Replaces all occurrences of a substring with another",
 	).InCategory(
 		MethodCategoryStrings,
 		"Replaces all occurrences of a substring with another string. Use for text transformation, cleaning data, or normalizing strings.",
@@ -1633,7 +1793,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"replace_all_many", "",
+		"replace_all_many", "Performs multiple find-and-replace operations in sequence",
 	).InCategory(
 		MethodCategoryStrings,
 		"Performs multiple find-and-replace operations in sequence using an array of `[old, new]` pairs. More efficient than chaining multiple `replace_all` calls. Use for bulk text transformations.",
@@ -1697,7 +1857,7 @@ func replaceAllManyImpl(args *ParsedParams) (simpleMethod, error) {
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"re_find_all", "",
+		"re_find_all", "Finds all matches of a regular expression in a string",
 	).InCategory(
 		MethodCategoryRegexp,
 		"Finds all matches of a regular expression in a string and returns them as an array. Use for extracting multiple patterns or validating repeating structures.",
@@ -1726,10 +1886,7 @@ var _ = registerSimpleMethod(
 			switch t := v.(type) {
 			case string:
 				matches := re.FindAllString(t, -1)
-				result = make([]any, 0, len(matches))
-				for _, str := range matches {
-					result = append(result, str)
-				}
+				result = toAnySlice(matches)
 			case []byte:
 				matches := re.FindAll(t, -1)
 				result = make([]any, 0, len(matches))
@@ -1748,7 +1905,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"re_find_all_submatch", "",
+		"re_find_all_submatch", "Finds all regex matches with capture groups",
 	).InCategory(
 		MethodCategoryRegexp,
 		"Finds all regex matches and their capture groups, returning an array of arrays where each inner array contains the full match and captured subgroups. Use for extracting structured data with capture groups.",
@@ -1779,10 +1936,7 @@ var _ = registerSimpleMethod(
 				groupMatches := re.FindAllStringSubmatch(t, -1)
 				result = make([]any, 0, len(groupMatches))
 				for _, matches := range groupMatches {
-					r := make([]any, 0, len(matches))
-					for _, str := range matches {
-						r = append(r, str)
-					}
+					r := toAnySlice(matches)
 					result = append(result, r)
 				}
 			case []byte:
@@ -1807,7 +1961,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"re_find_object", "",
+		"re_find_object", "Finds the first regex match as an object with named groups",
 	).InCategory(
 		MethodCategoryRegexp,
 		"Finds the first regex match and returns an object with named capture groups as keys (or numeric indices for unnamed groups). The key \"0\" contains the full match. Use for parsing structured text into fields.",
@@ -1864,7 +2018,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"re_find_all_object", "",
+		"re_find_all_object", "Finds all regex matches as objects with named groups",
 	).InCategory(
 		MethodCategoryRegexp,
 		"Finds all regex matches and returns an array of objects with named capture groups as keys. Each object represents one match with its captured groups. Use for parsing multiple structured records from text.",
@@ -1931,7 +2085,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"re_match", "",
+		"re_match", "Tests if a string matches a regular expression",
 	).InCategory(
 		MethodCategoryRegexp,
 		"Tests if a regular expression matches anywhere in a string, returning `true` or `false`. Use for validation or conditional routing based on patterns.",
@@ -1980,7 +2134,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"re_replace_all", "",
+		"re_replace_all", "Replaces all regex matches with a replacement string",
 	).InCategory(
 		MethodCategoryRegexp,
 		"Replaces all regex matches with a replacement string that can reference capture groups using `$1`, `$2`, etc. Use for pattern-based transformations or data reformatting.",
@@ -2032,7 +2186,7 @@ func reReplaceAllImpl(args *ParsedParams) (simpleMethod, error) {
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"split", "",
+		"split", "Splits a string into an array of substrings",
 	).InCategory(
 		MethodCategoryStrings,
 		"Splits a string into an array of substrings using a delimiter. Use for parsing CSV-like data, splitting paths, or breaking text into tokens.",
@@ -2042,13 +2196,23 @@ var _ = registerSimpleMethod(
 			`{"new_value":["foo","bar","baz"]}`,
 		),
 		NewExampleSpec("",
+			`root.new_value = this.value.split(",", true)`,
+			`{"value":"foo,,qux"}`,
+			`{"new_value":["foo",null,"qux"]}`,
+		),
+		NewExampleSpec("",
 			`root.words = this.sentence.split(" ")`,
 			`{"sentence":"hello world from bloblang"}`,
 			`{"words":["hello","world","from","bloblang"]}`,
 		),
-	).Param(ParamString("delimiter", "The delimiter to split with.")),
+	).Param(ParamString("delimiter", "The delimiter to split with.")).
+		Param(ParamBool("empty_as_null", "To treat empty substrings as null values").Default(false)),
 	func(args *ParsedParams) (simpleMethod, error) {
 		delim, err := args.FieldString("delimiter")
+		if err != nil {
+			return nil, err
+		}
+		emptyAsNull, err := args.FieldBool("empty_as_null")
 		if err != nil {
 			return nil, err
 		}
@@ -2056,17 +2220,23 @@ var _ = registerSimpleMethod(
 		return func(v any, ctx FunctionContext) (any, error) {
 			switch t := v.(type) {
 			case string:
-				bits := strings.Split(t, delim)
-				vals := make([]any, 0, len(bits))
-				for _, b := range bits {
-					vals = append(vals, b)
+				vals := strSplit(t, delim)
+				if emptyAsNull {
+					for i, v := range vals {
+						if v == "" {
+							vals[i] = nil
+						}
+					}
 				}
 				return vals, nil
 			case []byte:
-				bits := bytes.Split(t, delimB)
-				vals := make([]any, 0, len(bits))
-				for _, b := range bits {
-					vals = append(vals, b)
+				vals := byteSplit(t, delimB)
+				if emptyAsNull {
+					for i, v := range vals {
+						if len(v.([]byte)) == 0 {
+							vals[i] = nil
+						}
+					}
 				}
 				return vals, nil
 			}
@@ -2075,11 +2245,61 @@ var _ = registerSimpleMethod(
 	},
 )
 
+func toAnySlice[T any](slice []T) []any {
+	out := make([]any, len(slice))
+	for i, v := range slice {
+		out[i] = v
+	}
+	return out
+}
+
+func strSplit(s string, sep string) []any {
+	if len(sep) == 0 {
+		return toAnySlice(strings.Split(s, sep))
+	}
+	n := min(strings.Count(s, sep)+1, len(s)+1)
+	a := make([]any, n)
+	n--
+	i := 0
+	for i < n {
+		m := strings.Index(s, sep)
+		if m < 0 {
+			break
+		}
+		a[i] = s[:m]
+		s = s[m+len(sep):]
+		i++
+	}
+	a[i] = s
+	return a[:i+1]
+}
+
+func byteSplit(s []byte, sep []byte) []any {
+	if len(sep) == 0 {
+		return toAnySlice(bytes.Split(s, sep))
+	}
+	n := min(bytes.Count(s, sep)+1, len(s)+1)
+	a := make([]any, n)
+	n--
+	i := 0
+	for i < n {
+		m := bytes.Index(s, sep)
+		if m < 0 {
+			break
+		}
+		a[i] = s[:m]
+		s = s[m+len(sep):]
+		i++
+	}
+	a[i] = s
+	return a[:i+1]
+}
+
 //------------------------------------------------------------------------------
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"string", "",
+		"string", "Converts a value to a string representation",
 	).InCategory(
 		MethodCategoryCoercion,
 		"Converts any value to its string representation. Numbers, booleans, and objects are converted to strings; existing strings are unchanged. Use for type coercion or creating string representations.",
@@ -2105,7 +2325,7 @@ var _ = registerSimpleMethod(
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"trim", "",
+		"trim", "Removes leading and trailing characters from a string",
 	).InCategory(
 		MethodCategoryStrings,
 		"Removes leading and trailing characters from a string. Without arguments, removes whitespace. With a cutset argument, removes any characters in the cutset. Use for cleaning user input or normalizing strings.",
@@ -2141,7 +2361,7 @@ root.description = this.description.trim()`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"trim_prefix", "",
+		"trim_prefix", "Removes a specified prefix from the beginning of a string",
 	).InCategory(
 		MethodCategoryStrings,
 		"Removes a specified prefix from the beginning of a string if present. If the string doesn't start with the prefix, returns the string unchanged. Use for stripping known prefixes from identifiers or paths.",
@@ -2173,7 +2393,7 @@ root.description = this.description.trim_prefix("foobar_")`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"trim_suffix", "",
+		"trim_suffix", "Removes a specified suffix from the end of a string",
 	).InCategory(
 		MethodCategoryStrings,
 		"Removes a specified suffix from the end of a string if present. If the string doesn't end with the suffix, returns the string unchanged. Use for stripping file extensions or known suffixes.",
@@ -2207,7 +2427,7 @@ root.description = this.description.trim_suffix("_foobar")`,
 
 var _ = registerSimpleMethod(
 	NewMethodSpec(
-		"repeat", "",
+		"repeat", "Creates a string by repeating the input a specified number of times",
 	).InCategory(
 		MethodCategoryStrings,
 		"Creates a new string by repeating the input string a specified number of times. Use for generating padding, separators, or test data.",

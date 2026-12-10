@@ -254,7 +254,6 @@ func testReaderSuite(t *testing.T, codec, path string, data []byte, expected ...
 		wg.Add(len(expected))
 
 		for _, exp := range expected {
-			exp := exp
 			p, ackFn, err := r.Next(t.Context())
 			require.NoError(t, err)
 			require.Len(t, p, 1)
@@ -526,6 +525,16 @@ func TestCSVSkipBOMReader(t *testing.T) {
 
 	data = []byte("col1,col2,col3")
 	testReaderSuite(t, "csv", "", data)
+}
+
+func TestGzipDefaultsToAllBytes(t *testing.T) {
+	var gzipBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzipBuf)
+	_, _ = zw.Write([]byte("hello world"))
+	zw.Close()
+
+	// "gzip" alone should behave like "gzip/all-bytes"
+	testReaderSuite(t, "gzip", "", gzipBuf.Bytes(), "hello world")
 }
 
 func TestAllBytesReader(t *testing.T) {
@@ -831,7 +840,6 @@ func testMultipartReaderSuite(t *testing.T, codec, path string, data []byte, exp
 		wg.Add(len(expected))
 
 		for _, exp := range expected {
-			exp := exp
 			p, ackFn, err := r.Next(t.Context())
 			require.NoError(t, err)
 			require.Len(t, p, len(exp))

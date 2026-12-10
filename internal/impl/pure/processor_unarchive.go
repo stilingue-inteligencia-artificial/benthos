@@ -26,6 +26,8 @@ func unarchiveProcConfig() *service.ConfigSpec {
 		Description(`
 When a message is unarchived the new messages replace the original message in the batch. Messages that are selected but fail to unarchive (invalid format) will remain unchanged in the message batch but will be flagged as having failed, allowing you to xref:configuration:error_handling.adoc[error handle them].
 
+Unarchived messages are kept in the same batch. To process each unarchived message individually, follow this processor with a ` + "xref:components:processors/split.adoc[`split` processor]" + `.
+
 == Metadata
 
 The metadata found on the messages handled by this processor will be copied into the resulting messages. For the unarchive formats that contain file information (tar, zip), a metadata field is also added to each message called ` + "`archive_filename`" + ` with the extracted filename.
@@ -39,7 +41,7 @@ The metadata found on the messages handled by this processor will be copied into
 			`json_array`:     `Attempt to parse a message as a JSON array, and extract each element into its own message.`,
 			`json_map`:       `Attempt to parse the message as a JSON map and for each element of the map expands its contents into a new message. A metadata field is added to each message called ` + "`archive_key`" + ` with the relevant key from the top-level map.`,
 			`csv`:            `Attempt to parse the message as a csv file (header required) and for each row in the file expands its contents into a json object in a new message.`,
-			`csv:x`:          `Attempt to parse the message as a csv file (header required) and for each row in the file expands its contents into a json object in a new message using a custom delimiter. The custom delimiter must be a single character, e.g. the format "csv:\t" would consume a tab delimited file.`,
+			`csv:x`:          `Attempt to parse the message as a csv file (header required) and for each row in the file expands its contents into a json object in a new message using a custom delimiter. The custom delimiter must be a single character. For example, the format "csv:\t" would consume a tab delimited file.`,
 		}).Description("The unarchiving format to apply.").LintRule(``)) // NOTE: We disable the linter here because `csv:x` is a dynamic pattern
 }
 
@@ -303,8 +305,8 @@ func strToUnarchiver(str string) (unarchiveFunc, error) {
 		return csvUnarchive(nil), nil
 	}
 
-	if strings.HasPrefix(str, "csv:") {
-		by := strings.TrimPrefix(str, "csv:")
+	if after, ok := strings.CutPrefix(str, "csv:"); ok {
+		by := after
 		if by == "" {
 			return nil, errors.New("csv format requires a non-empty delimiter")
 		}

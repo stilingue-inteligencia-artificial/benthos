@@ -29,15 +29,17 @@ import (
 // Manager provides a mock benthos manager that components can use to test
 // interactions with fake resources.
 type Manager struct {
-	Version string
+	Version    string
+	StrictMode bool
 
-	Inputs     map[string]*Input
-	Caches     map[string]map[string]CacheItem
-	RateLimits map[string]RateLimit
-	Outputs    map[string]OutputWriter
-	Processors map[string]Processor
-	Pipes      map[string]<-chan message.Transaction
-	lock       sync.Mutex
+	Inputs          map[string]*Input
+	Caches          map[string]map[string]CacheItem
+	RateLimits      map[string]RateLimit
+	Outputs         map[string]OutputWriter
+	Processors      map[string]Processor
+	CustomResources map[string]map[string]any
+	Pipes           map[string]<-chan message.Transaction
+	lock            sync.Mutex
 
 	genericValues *sync.Map
 
@@ -54,18 +56,19 @@ type Manager struct {
 // NewManager provides a new mock manager.
 func NewManager() *Manager {
 	return &Manager{
-		Version:       "mock",
-		Inputs:        map[string]*Input{},
-		Caches:        map[string]map[string]CacheItem{},
-		RateLimits:    map[string]RateLimit{},
-		Outputs:       map[string]OutputWriter{},
-		Processors:    map[string]Processor{},
-		Pipes:         map[string]<-chan message.Transaction{},
-		CustomFS:      ifs.OS(),
-		M:             metrics.Noop(),
-		L:             log.Noop(),
-		T:             noop.NewTracerProvider(),
-		genericValues: &sync.Map{},
+		Version:         "mock",
+		Inputs:          map[string]*Input{},
+		Caches:          map[string]map[string]CacheItem{},
+		RateLimits:      map[string]RateLimit{},
+		Outputs:         map[string]OutputWriter{},
+		Processors:      map[string]Processor{},
+		CustomResources: map[string]map[string]any{},
+		Pipes:           map[string]<-chan message.Transaction{},
+		CustomFS:        ifs.OS(),
+		M:               metrics.Noop(),
+		L:               log.Noop(),
+		T:               noop.NewTracerProvider(),
+		genericValues:   &sync.Map{},
 	}
 }
 
@@ -73,6 +76,11 @@ func NewManager() *Manager {
 // benthos engine.
 func (m *Manager) EngineVersion() string {
 	return m.Version
+}
+
+// Strict reports whether strict error handling is enabled.
+func (m *Manager) Strict() bool {
+	return m.StrictMode
 }
 
 // ForStream returns the same mock manager.
@@ -149,6 +157,9 @@ func (m *Manager) Path() []string { return nil }
 
 // Label always returns empty.
 func (m *Manager) Label() string { return "" }
+
+// StreamID always returns empty.
+func (m *Manager) StreamID() string { return "" }
 
 // Metrics returns a no-op metrics.
 func (m *Manager) Metrics() metrics.Type { return m.M }
@@ -392,4 +403,36 @@ func (m *Manager) GetOrSetGeneric(key, value any) (actual any, loaded bool) {
 // SetGeneric attempts to set a generic resource to a given value by key.
 func (m *Manager) SetGeneric(key, value any) {
 	m.genericValues.Store(key, value)
+}
+
+// ProbeCustomResource returns true if a custom resource exists under the
+// provided type name and label.
+func (m *Manager) ProbeCustomResource(typeName, label string) bool {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+
+	labels, ok := m.CustomResources[typeName]
+	if !ok {
+		return false
+	}
+	_, ok = labels[label]
+	return ok
+}
+
+// GetCustomResource returns a custom resource by type name and label.
+func (m *Manager) GetCustomResource(typeName, label string) (any, bool) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+
+	labels, ok := m.CustomResources[typeName]
+	if !ok {
+		return nil, false
+	}
+	v, ok := labels[label]
+	return v, ok
+}
+
+// ConnectionTest returns an empty list of connection test results.
+func (m *Manager) ConnectionTest(ctx context.Context) (component.ConnectionTestResults, error) {
+	return component.ConnectionTestResults{}, nil
 }

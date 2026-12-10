@@ -25,6 +25,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/internal/component"
 	"github.com/redpanda-data/benthos/v4/public/service"
 	"github.com/redpanda-data/benthos/v4/public/service/codec"
+	"github.com/redpanda-data/benthos/v4/public/service/securetls"
 	"github.com/redpanda-data/benthos/v4/public/utils/netutil"
 )
 
@@ -56,7 +57,7 @@ func socketServerInputSpec() *service.ConfigSpec {
 				Description("The address to listen from.").
 				Examples("/tmp/benthos.sock", "0.0.0.0:6000"),
 			service.NewStringField(issFieldAddressCache).
-				Description("An optional xref:components:caches/about.adoc[`cache`] within which this input should write it's bound address once known. The key of the cache item containing the address will be the label of the component suffixed with `_address` (e.g. `foo_address`), or `socket_server_address` when a label has not been provided. This is useful in situations where the address is dynamically allocated by the server (`127.0.0.1:0`) and you want to store the allocated address somewhere for reference by other systems and components.").
+				Description("An optional xref:components:caches/about.adoc[`cache`] within which this input should write its bound address once known. The key of the cache item containing the address will be the label of the component suffixed with `_address` (for example, `foo_address`), or `socket_server_address` when a label has not been provided. This is useful in situations where the address is dynamically allocated by the server (`127.0.0.1:0`) and you want to store the allocated address somewhere for reference by other systems and components.").
 				Optional().
 				Version("4.25.0"),
 			netutil.ListenerConfigSpec(),
@@ -77,11 +78,11 @@ func socketServerInputSpec() *service.ConfigSpec {
 					issFieldTLSClientAuthRequireValid:  "requires a valid client certificate.",
 					issFieldTLSClientAuthVerifyIfGiven: "will verify a certificate, if one is sent by the client.",
 				}).
-					Description("How client authentication is handled.").
+					Description("Specifies how client authentication is handled when using TLS.").
 					Default(issFieldTLSClientAuthNoClientCert).
-					Version("4.44.1"),
+					Version("4.54.0"),
 			).
-				Description("TLS specific configuration, valid when the `network` is set to `tls`.").
+				Description("TLS specific configuration, valid when the `network` is set to `tls`.").Version("4.12.0").
 				Optional(),
 			service.NewAutoRetryNacksToggleField(),
 		).
@@ -189,10 +190,9 @@ func (t *socketServerInput) Connect(ctx context.Context) error {
 		if cert, err = loadOrCreateCertificate(t.tlsCert, t.tlsKey, t.tlsSelfSigned); err != nil {
 			return err
 		}
-		config := &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			ClientAuth:   t.tlsClientAuth,
-		}
+		config := securetls.NewConfig(securetls.SecurityLevelNormal)
+		config.Certificates = []tls.Certificate{cert}
+		config.ClientAuth = t.tlsClientAuth
 		var baseListener net.Listener
 		baseListener, err = lc.Listen(ctx, "tcp", t.address)
 		if err != nil {

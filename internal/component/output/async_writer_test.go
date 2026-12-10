@@ -80,10 +80,38 @@ func (w *writerCantSend) Close(context.Context) error { return nil }
 
 //------------------------------------------------------------------------------
 
+func TestAsyncWriterIgnoreConnectionErrors(t *testing.T) {
+	t.Setenv("BENTHOS_IGNORE_OUTPUT_CONN_ERRORS", "true")
+	t.Setenv("BENTHOS_RECONNECT_TIMEOUT", "5m")
+
+	w, err := NewAsyncWriter("foo", 1, false, writerCantConnect{}, component.NoopObservability())
+	require.NoError(t, err)
+	msgChan := make(chan message.Transaction)
+	require.NoError(t, w.Consume(msgChan))
+	w.TriggerStartConsuming()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	results := make(chan error, 1)
+	select {
+	case msgChan <- message.NewTransaction(message.QuickBatch([][]byte{[]byte("test")}), results):
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case err := <-results:
+		require.ErrorIs(t, err, component.ErrNotConnected)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	w.TriggerCloseNow()
+	require.NoError(t, w.WaitForClose(ctx))
+}
+
 func TestAsyncWriterCantConnect(t *testing.T) {
 	t.Parallel()
 
-	w, err := NewAsyncWriter("foo", 1, writerCantConnect{}, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerCantConnect{}, component.NoopObservability())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +140,7 @@ func TestAsyncWriterCantSendClosed(t *testing.T) {
 
 	writerImpl := &writerCantSend{}
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -138,7 +166,7 @@ func TestAsyncWriterCantSendClosedChan(t *testing.T) {
 
 	writerImpl := &writerCantSend{}
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -167,7 +195,7 @@ func TestAsyncWriterStartClosed(t *testing.T) {
 
 	writerImpl := newAsyncMockWriter()
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -198,7 +226,7 @@ func TestAsyncWriterClosesOnReconn(t *testing.T) {
 
 	writerImpl := newAsyncMockWriter()
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -249,7 +277,7 @@ func TestAsyncWriterClosesOnResend(t *testing.T) {
 
 	writerImpl := newAsyncMockWriter()
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -307,7 +335,7 @@ func TestAsyncWriterCanReconnect(t *testing.T) {
 
 	writerImpl := newAsyncMockWriter()
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -375,7 +403,7 @@ func TestAsyncWriterCanReconnectAsync(t *testing.T) {
 
 	writerImpl := newAsyncMockWriter()
 
-	w, err := NewAsyncWriter("foo", 2, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 2, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +511,7 @@ func TestAsyncWriterCantReconnect(t *testing.T) {
 
 	writerImpl := newAsyncMockWriter()
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -546,7 +574,7 @@ func TestAsyncWriterHappyPath(t *testing.T) {
 
 	exp := [][]byte{[]byte("foo"), []byte("bar")}
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return
@@ -611,7 +639,7 @@ func TestAsyncWriterSadPath(t *testing.T) {
 	exp := [][]byte{[]byte("foo"), []byte("bar")}
 	expErr := errors.New("message got lost or something")
 
-	w, err := NewAsyncWriter("foo", 1, writerImpl, component.NoopObservability())
+	w, err := NewAsyncWriter("foo", 1, false, writerImpl, component.NoopObservability())
 	if err != nil {
 		t.Error(err)
 		return

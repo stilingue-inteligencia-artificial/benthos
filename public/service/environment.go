@@ -121,15 +121,6 @@ func (e *Environment) UseFS(fs *FS) {
 	})
 }
 
-// NewStreamBuilder creates a new StreamBuilder upon the defined environment,
-// only components known to this environment will be available to the stream
-// builder.
-func (e *Environment) NewStreamBuilder() *StreamBuilder {
-	sb := NewStreamBuilder()
-	sb.env = e
-	return sb
-}
-
 //------------------------------------------------------------------------------
 
 func (e *Environment) getBloblangParserEnv() *ibloblang.Environment {
@@ -142,6 +133,28 @@ func (e *Environment) getBloblangParserEnv() *ibloblang.Environment {
 }
 
 //------------------------------------------------------------------------------
+
+// RegisterCustomResource registers a named custom resource type. The provided
+// spec defines the YAML configuration for the resource (a "label" field is
+// added automatically). The name is used as-is for the top-level YAML config
+// field and can be accessed by components via Resources.AccessCustomResource.
+//
+// Returns an error if the name conflicts with a built-in config field or a
+// previously registered custom resource type.
+//
+// If the value returned by the constructor implements Closer (with a
+// Close(context.Context) error method) it will be closed with the shutdown
+// context when the stream shuts down. As a fallback, io.Closer is also
+// supported but does not receive the shutdown context.
+func (e *Environment) RegisterCustomResource(name string, spec *ConfigSpec, ctor CustomResourceConstructor) error {
+	return e.internal.RegisterCustomResource(bundle.CustomResourceType{
+		Name:   name,
+		Fields: spec.component.Config.Children,
+		Constructor: func(pConf *docs.ParsedConfig, nm bundle.NewManagement) (any, error) {
+			return ctor(&ParsedConfig{i: pConf, mgr: nm}, newResourcesFromManager(nm))
+		},
+	})
+}
 
 // RegisterBatchBuffer attempts to register a new buffer plugin by providing a
 // description of the configuration for the buffer and a constructor for the
@@ -344,7 +357,7 @@ func (e *Environment) RegisterOutput(name string, spec *ConfigSpec, ctor OutputC
 				return nil, fmt.Errorf("invalid maxInFlight parameter: %v", maxInFlight)
 			}
 			w := newAirGapWriter(nm, op)
-			o, err := output.NewAsyncWriter(conf.Type, maxInFlight, w, nm)
+			o, err := output.NewAsyncWriter(conf.Type, maxInFlight, nm.Strict(), w, nm)
 			if err != nil {
 				return nil, err
 			}
@@ -390,11 +403,17 @@ func (e *Environment) RegisterBatchOutput(name string, spec *ConfigSpec, ctor Ba
 			}
 
 			w := newAirGapBatchWriter(nm, op)
-			o, err := output.NewAsyncWriter(conf.Type, maxInFlight, w, nm)
+			o, err := output.NewAsyncWriter(conf.Type, maxInFlight, nm.Strict(), w, nm)
 			if err != nil {
 				return nil, err
 			}
-			return batcher.NewFromConfig(batchPolicy.toInternal(), o, nm)
+			var batcherOpts []batcher.OptFunc
+			if maxInFlight == 1 {
+				// A single writer writes batches in the order they are
+				// flushed.
+				batcherOpts = append(batcherOpts, batcher.OptChildWritesInOrder())
+			}
+			return batcher.NewFromConfig(batchPolicy.toInternal(), o, nm, batcherOpts...)
 		},
 	), componentSpec)
 }

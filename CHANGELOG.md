@@ -3,6 +3,251 @@ Changelog
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+## 4.86.0 - 2026-12-07
+
+### Added
+
+- Go API: The `public/utils/ordering` package lets an input that holds messages back to preserve their order learn, before a message is acknowledged, that the messages behind it no longer need to be held back. (@Jeffail)
+
+### Changed
+
+- The batch policy of an output with a `max_in_flight` of `1` now settles the ordering of a message when it joins a batch, see the `public/utils/ordering` package. Inputs that use the package are then no longer limited to one of their own batches per flush. For those inputs a batch that fails is written again behind the batches released since, and ordering is not kept when messages are brokered across more than one output. Outputs with a higher `max_in_flight` behave as before. (@Jeffail)
+
+### Fixed
+
+- A message returned by a processor that removes, reorders or regroups the messages of a batch (a `mapping` that deletes, `split`, `group_by`, `group_by_value`, `select_parts`) was given the context of whichever message had been at its position in the batch. A later failure was then attributed to the wrong source message: that message was delivered again, and the one that failed was acknowledged without being written. A message now keeps the context of the message it was derived from. (@Jeffail)
+- The count of messages that an `archive` was made from is no longer discarded, which outputs use for the `output_sent` metric. (@Jeffail)
+- With `error_handling.strict` enabled, whether a failed message skipped the remaining processors was decided from the first message of its batch, so a failed message elsewhere in the batch could be combined, rewritten or dropped and then acknowledged, and a failed first message caused the messages behind it to be written unprocessed. This is now decided for each message, and a processor that acts across a batch is given only the messages that have not failed. (@Jeffail)
+- With `error_handling.strict` enabled, the processors of a `batching` policy now skip a message that has failed, and a message that has already failed is rejected before it joins the batch of an input or output. A batch is rejected whole when a message fails within `batching` processors that also combine or remove messages. (@Jeffail)
+- With `error_handling.strict` enabled, a `while` processor makes its `check` against the messages that have not failed, and a `branch` processor reports an alignment error when its child processors move a failed message. (@Jeffail)
+- The `try_catch` processor no longer runs its `catch` processors on messages that did not fail when a processor within it expands a message into several. (@Jeffail)
+- When pipeline processors return more than one batch, an output error that identifies the messages that failed is now applied to those messages alone rather than to every message that shared a batch with them. (@Jeffail)
+- An input with a `batching` policy no longer acknowledges a message that a processor expanded into several when one of those other than the first is rejected. (@Jeffail)
+- With `error_handling.strict` enabled, the `cached` processor no longer stores the result of a message that failed. (@Jeffail)
+- Go API: `ExecuteProcessors` now applies strict error handling when it is given the context of a stream that has it enabled, which also covers the child processors of the `cached` processor. (@Jeffail)
+- A value substituted for `${NAME}` in a config that holds a carriage return, next line (U+0085), line separator (U+2028) or paragraph separator (U+2029) no longer ends the line it is on, which let the rest of the value be read as config. These are now escaped as a line feed already was, and a carriage return at the end of a value is removed. A value that is not valid UTF-8 is now an error. (@Jeffail)
+- The `memory` cache no longer rejects an `add` of a key whose TTL has expired. A `dedupe` processor that saw a key again and again could drop it forever; a key now passes again once its TTL ends. (@squiidz)
+
+## 4.85.0 - 2026-11-17
+
+### Added
+
+- Go API: `Resources.RegisterEndpoint` registers a custom endpoint on the service-wide HTTP server. (@Jeffail)
+- Go API: `CLIOptAddTeeMetrics` feeds every metric, under its original name and before the `metrics` mapping, to an additional `MetricsExporter` alongside the configured one. (@Jeffail)
+- CLI: Each `--help-autocomplete` entry now has a `flags` array that lists the command's own flags with their type, shorthand, description, default, and whether they are required, in the shape `rpk --print-tree` uses. Hidden flags are left out. Each entry also has a `use` field, the command's name followed by its `ArgsUsage`, so rpk can show the command's positional arguments in its usage line. (@JakeSCahill)
+
+### Fixed
+
+- Go API: `EnvironmentSchema.Minimise` and the `json-full-scrubbed` list format no longer blank the field, option and Bloblang parameter descriptions of later schemas built from the same environment. (@JakeSCahill)
+- Go API: `redact.Error` no longer removes a password named with `Conns` from within other text, such as a host name, where the text around the marker could reveal the password. (@Jeffail)
+- The username of an http(s), websocket or NATS URL without a password, such as `https://<token>@github.com/org/repo` or `nats://<token>@host:4222`, is now redacted from errors, logs and spans, as it is usually a token. (@Jeffail)
+- Inputs that retry nacked messages no longer hang on shutdown when the stop arrives during a retry backoff. (@squiidz)
+- Gzip data written by the `compress` processor, the `compress` Bloblang method and the `http_server` input's compressed responses no longer carries a bogus modification time in the gzip header. The MTIME field is now zero, which RFC 1952 defines as "not set". (@Jeffail)
+
+## 4.84.0 - 2026-10-22
+
+### Added
+
+- CLI: `list --format json-full --docs-format markdown` renders every doc string as Markdown, with xrefs and anchors resolved to absolute docs links, links to components the distribution lacks reduced to text, and `env-cloud` conditionals resolved for the distribution. The output's new `docs_format` field says which format the doc strings are in. The default stays `asciidoc`. (@JakeSCahill)
+- Go API: `ConfigSchema.SetDocsAttributes` declares the AsciiDoc attributes set for a distribution's readers (`DocsAttributeCloud` for Redpanda Cloud), `ConfigSchema.MarshalJSONV0Markdown` renders the schema with Markdown doc strings, `LintDocsConditionals` checks a doc string's conditionals, `CLIOptSetDocsComponentURLs` maps other docs site components for link resolution, and `CLIOptSetDocsHasComponent` and `DocsMarkdownOptions.HasComponent` say which component links a distribution keeps. `ConfigSpec.Description` documents how doc strings are published and how to write a Cloud conditional. (@JakeSCahill)
+
+### Fixed
+
+- Go API: The `lint` and `test` subcommands now accept the custom flags set with `CLIOptCustomRunFlags` after the subcommand name, as `run` and `streams` already do. (@Leward)
+
+## 4.83.0 - 2026-10-15
+
+### Added
+
+- Go API: New `public/utils/redact` package for removing credentials from connection strings and errors. (@Jeffail)
+
+### Fixed
+
+- Credentials in URLs are no longer included in errors, logs, spans or request dumps, which also hide credential headers such as `Authorization`. This covers the HTTP components, `websocket`, the `parse_url` method, URL config fields and the `studio` CLI. (@Jeffail)
+- HTTP components: A retry whose request fails to be created is now backed off instead of spinning. (@Jeffail)
+
+## 4.82.0 - 2026-10-09
+
+### Added
+
+- Go API: New `NewOAuth2Field`, `NewRetryBackOffFields` and `NewMaxRetriesField` functions in the `service` package define the `oauth2` object and the `max_retries` and `backoff` retry fields that components in this module use, so plugins can reuse them instead of defining their own copies. (@JakeSCahill)
+
+### Changed
+
+- The `cache` output now defaults `key` to `${!timestamp_unix_nano()}-${!uuid_v4()}` instead of using the impure `count` function, so the default works in builds that only allow pure Bloblang, such as Redpanda Cloud. Keys stay unique per message. Examples that used `count` or `env` now use pure alternatives, and the `json_schema` method describes loading a schema with `file` instead of showing it in an example. (@JakeSCahill)
+
+## 4.81.0 - 2026-09-18
+
+### Changed
+
+- Streams mode: The HTTP endpoints for creating, updating and removing streams (`POST /streams/{id}`, `GET /streams`, `/streams/{id}/stats` and `/resources/{type}/{id}`) are no longer registered by default and are enabled with the new `--bind-http` flag. The service-wide HTTP server still binds as configured, so `/ping`, `/stats`, `/metrics` and endpoints registered by `http_server` components are unaffected. The `--no-api` flag is deprecated and now only prints a warning. (@squiidz)
+- Inputs and outputs `dynamic`: Added a `bind_http` field (default `false`) that gates registration of the runtime REST endpoints (`/inputs`, `/inputs/{id}`, `/outputs`, `/outputs/{id}` and so on). Existing configurations that manage components over HTTP must set `bind_http: true`. (@squiidz)
+
+## 4.80.0 - 2026-09-10
+
+### Changed
+
+- Input/Output `websocket`: A config that sets `tls.enabled: true` against a `ws://` URL is now rejected at startup. Previously the TLS settings were silently ignored, the connection was plaintext, and any configured `basic_auth`, `jwt` or `oauth` credentials were sent in the clear. Use a `wss://` URL to connect with TLS. (@Leward)
+
+### Fixed
+
+- All inputs: When a connection is lost immediately after being established, the input now waits a fixed 100ms before reconnecting. 
+  This prevents rapid reconnect loops against sources that repeatedly drop connections. 
+  Note that inputs using the dropped connection signal to advance to the next source (e.g. `subprocess` with `restart_on_exit`) now include this 100ms delay. (@Leward)
+- Input `csv`: Reading a sequence of files now advances between them internally, so moving to the next file no longer incurs the reconnect delay that applies to a lost connection. (@Leward)
+- Input `csv`: File handles are now closed explicitly once a file is fully read, instead of relying on the garbage
+  collector to close them. (@Leward)
+
+## 4.79.0 - 2026-09-03
+
+### Changed
+
+- Input `websocket`: The default value of `max_message_size` has changed from `0` (unlimited) to `33554432` (32 MiB). An unlimited read allows the websocket server to make the process allocate an unbounded amount of memory with a single streamed message. Pipelines that receive larger messages must now set `max_message_size` explicitly; a value of `0` restores the previous unlimited behaviour. (@Leward)
+
+### Fixed
+
+- Input/Output `websocket`: Connection attempts (dial and upgrade handshake) and input reads now honor context
+  cancellation, preventing graceful shutdown from hanging on unresponsive servers or idle connections. (@Leward)
+- Output `websocket`: A failed write now closes the connection instead of leaking it before the reconnect. (@Leward)
+- Streams mode: Deleting a stream (via `DELETE /streams/{id}`, or the delete performed by a stream update) now purges the stream's metric series (labeled `stream="<id>"`) from metrics exporters that support series deletion, instead of leaving them registered with frozen values until the process restarts. The `json_api` exporter supports this, and plugin metrics exporters opt in by implementing the new optional `service.MetricsExporterSeriesDeleter` interface. Note that the purge matches on the `stream` label, so a `metrics.mapping` that renames or drops that label prevents the affected series from being purged. (@squiidz)
+
+## 4.78.0 - 2026-08-20
+
+### Added
+
+- Input `websocket`: Added a `max_message_size` field that bounds the size of individual inbound messages via the underlying connection's read limit. (@prakhargarg105)
+
+### Fixed
+
+- Input `file`: The known file size is now passed to the scanner as a hint, allowing the `to_the_end` scanner to pre-allocate its read buffer instead of growing it repeatedly via `io.ReadAll`. This avoids the transient double-buffering that previously made peak memory roughly twice the file size when reading a whole file (measured ~59% fewer bytes allocated, and 36 allocations down to 2, for a 64 MiB file). The size is treated purely as a hint and never affects the bytes returned: sources of unknown size retain the exact `io.ReadAll` behaviour, pre-allocation from a hint is capped at 128 MiB to guard against wildly wrong sizes, a hint that overestimates the content does not pin the excess capacity for the message's lifetime, and the `decompress` scanner strips the hint before it reaches its child, as it describes the compressed stream. Deprecated string `codec` configs are unaffected. (@rockdatasrl001)
+
+## 4.77.0 - 2026-07-30
+
+### Added
+
+- Config: Added `ShortDescription` field to support improved UI help text. (@prakhargarg105)
+
+## 4.76.0 - 2026-06-25
+
+### Added
+
+- Processor: Added a `try_catch` processor that executes a list of `processors` with "try" semantics and routes any failed message to a separate list of `catch` processors for recovery. Before the `catch` processors run, the failure is moved into a metadata object (`error` by default, configurable via `error_metadata`) with `what`/`name`/`label`/`path` fields, and the message's failure flag is cleared, so the recovery runs under the normal error semantics and the original error is available as a variable (e.g. `@error.what`). (@Jeffail)
+- Processor: `http` processor now extracts response headers into metadata on error responses. (@twmb)
+- Config: Added an `error_handling.strict` field (default `false`). When enabled, a processing error is terminal for the affected message: it skips the remaining processors in its pipeline and is rejected (nacked) at the output rather than written. Expected errors are recovered by wrapping the fallible step within a `try_catch` (or `retry`) processor. This behaviour is expected to become the default in the next major version. (@Jeffail)
+- Linting: With `error_handling.strict` enabled, a lint warning is now raised for any `catch` processor (at any nesting depth), since under strict error handling a failed message short-circuits past it and it will never recover anything; recovery should use `try_catch` instead. (@Jeffail)
+
+## 4.75.0 - 2026-06-18
+
+### Fixed
+
+- workflow: Build skipList before exclude enrichment in apply section (@tifennlegoff)
+
+## 4.74.0 - 2026-06-11
+
+### Changed
+
+- Updated various packages and dependencies
+
+## 4.73.0 - 2026-05-07
+
+### Added
+
+- Schema: Added Date, TimeOfDay, UUID and timestamp/time-of-day params (@twmb)
+
+## 4.72.0 - 2026-05-01
+
+### Added
+
+- Schema: Added a `Decimal` common type carrying precision and scale via a new `LogicalParams` struct, enabling lossless conversion between Avro, Parquet, and database `NUMBER`/`NUMERIC` decimals. Includes `NewDecimal`, `FormatDecimal`/`ParseDecimal`, and `DecimalParams.Format`/`Parse`/`ValidateValue` helpers, plus a `Common.Validate` entry point. `ParseFromAny` and `InferFromAny` now accept `encoding/json.Number` values, so schemas pipelined through `json.Decoder.UseNumber()` round-trip without precision loss. (@Jeffail)
+- Schema: Added a `BigDecimal` common type for arbitrary-precision decimals, alongside `NewBigDecimal`, `FormatBigDecimal`, and `ParseBigDecimal` helpers. Use it for sources that lack column-level precision (Postgres `numeric` without `(p, s)`, Oracle `NUMBER` with no `DATA_PRECISION`, MongoDB `Decimal128`). `Common.Validate` enforces `BigDecimal` as a leaf type with no logical parameters. (@Jeffail)
+
+## 4.70.0 - 2026-04-02
+
+### Added
+
+- docs: Add top-level descriptions to Bloblang methods (@jakescahill)
+
+### Changed
+
+- API: Switch plugins from Experimental to Stable by default (@prakhargarg105)
+
+## 4.69.0 - 2026-03-19
+
+### Added
+
+- Bloblang: The `hash` method now supports `sha3_256` and `sha3_512` algorithms. (@prakhargarg105)
+- Bloblang: Added `parse_logfmt` method. (@twmb)
+- Bloblang: Added `escape_url_path` and `unescape_url_path` methods. (@twmb) 
+- Processor/switch: Added `continue` option for conditional case chaining. (@twmb)
+- API: Added custom resource type registration. (@mmatczuk)
+- CLI: Added `--verbose` flag to list test case names. (@twmb)
+
+### Changed
+
+- Codec: Default to all-bytes reader for decompression codecs. (@twmb)
+
+### Fixed
+
+- Stdin: Fix watcher mode swallowing first message after reload. (@twmb)
+- Env: Handle Windows line terminators in dotenv parser. (@twmb)
+- Pipeline: Defer processor close in pool until all workers exit. (@twmb)
+
+## 4.68.0 - 2026-03-13
+
+### Added
+
+- Go API: Add `NewMessageWithContext` to `service` package for constructing messages with an associated context. (@prakhargarg105)
+
+## 4.67.0 - 2026-03-05
+
+### Added
+
+- Profiling: allow specifying mutex profiling rate (@rockwotj)
+- Go API: Add `Resources.StreamID()` in `service` package (@mmatczuk)
+
+## 4.66.0 - 2026-02-27
+
+### Added
+
+- The `command` processor now emits the `exit_code` metadata field. (@mihaitodor)
+- Go API: `Message` now exposes `MetaGetImmut` and `MetaSetImmut` methods for reading and writing metadata values of any type with immutable semantics. (@Jeffail)
+
+### Fixed
+
+- Fixed a regression where input and output resources imported but unused were being initialized. (@Jeffail)
+
+## 4.65.1 - 2026-02-20
+
+### Added
+
+- Go API: Common schemas now support Any field types. (@Jeffail)
+
+### Fixed
+
+- `test` command: Templates registered via the `-t` flag are now correctly available during test execution. (@Phantal)
+
+## 4.65.0 - 2026-02-18
+
+### Added
+
+- Go API: Schema caching and fingerprinting support added to avoid redundant format conversions. (@Jeffail)
+- Bloblang method `split` now supports converting empty substrings to `null` directly. (@rockwotj)
+
+## 4.64.0 - 2026-01-30
+
+### Added
+
+- Go API: New `ConfigQuerier` API added for extracting parsed configs. (@Jeffail)
+- Go API: The `Resources` type now supports executing connection tests across all resources. (@Jeffail)
+
+## 4.63.1 - 2026-01-16
+
+### Fixed
+
+- http_server: Use `SO_REUSEADDR` to avoid being blocked by `TIME_WAIT` upon connector restart. (@vuldin)
+
 ## 4.63.0 - 2025-12-18
 
 ### Added

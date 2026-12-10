@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package codec
 
@@ -25,7 +25,7 @@ func DeprecatedCodecFields(defaultScanner string) []*service.ConfigField {
 		service.NewInternalField(codec.NewReaderDocs(fieldCodecFromString)).Deprecated().Optional(),
 		service.NewIntField(crFieldMaxBuffer).Deprecated().Default(1000000),
 		service.NewScannerField(crFieldCodec).
-			Description("The xref:components:scanners/about.adoc[scanner] by which the stream of bytes consumed will be broken out into individual messages. Scanners are useful for processing large sources of data without holding the entirety of it within memory. For example, the `csv` scanner allows you to process individual CSV rows without loading the entire CSV file in memory at once.").
+			Description("The xref:components:scanners/about.adoc[scanner] used to split the stream of bytes into individual messages. Scanners are useful for processing large data sources efficiently without holding the entire data set in memory. For example, the `csv` scanner processes individual rows in a CSV file without loading the entire file in memory.").
 			Default(map[string]any{defaultScanner: map[string]any{}}).
 			Version("4.25.0").
 			Optional(),
@@ -118,10 +118,11 @@ type codecRPublic struct {
 }
 
 func (r *codecRPublic) Create(rdr io.ReadCloser, aFn service.AckFunc, details *service.ScannerSourceDetails) (DeprecatedFallbackStream, error) {
-	sDetails := service.NewScannerSourceDetails()
-	sDetails.SetName(details.Name())
-
-	os, err := r.newCtor.Create(rdr, aFn, sDetails)
+	// The details are passed through wholesale rather than copied field by
+	// field: a copy silently drops any field this layer doesn't know about
+	// (which is how SizeHint was originally lost here), and the downstream
+	// Create is nil-safe.
+	os, err := r.newCtor.Create(rdr, aFn, details)
 	if err != nil {
 		return nil, err
 	}

@@ -71,7 +71,7 @@ http_server:
 	defer server.Close()
 
 	// Test both single and multipart messages.
-	for i := 0; i < nTestLoops; i++ {
+	for i := range nTestLoops {
 		testStr := fmt.Sprintf("test%v", i)
 		testResponse := fmt.Sprintf("response%v", i)
 		// Send it as single part
@@ -110,7 +110,7 @@ http_server:
 	}
 
 	// Test MIME multipart parsing, as defined in RFC 2046
-	for i := 0; i < nTestLoops; i++ {
+	for i := range nTestLoops {
 		partOne := fmt.Sprintf("test%v part one", i)
 		partTwo := fmt.Sprintf("test%v part two", i)
 
@@ -156,7 +156,7 @@ http_server:
 	// Test requests without content-type
 	client := &http.Client{}
 
-	for i := 0; i < nTestLoops; i++ {
+	for i := range nTestLoops {
 		testStr := fmt.Sprintf("test%v", i)
 		testResponse := fmt.Sprintf("response%v", i)
 		// Send it as single part
@@ -837,15 +837,13 @@ http_server:
 	}
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
+	wg.Go(func() {
 		if clientErr := client.WriteMessage(
 			websocket.BinaryMessage, []byte("hello world 1"),
 		); clientErr != nil {
 			t.Error(clientErr)
 		}
-		wg.Done()
-	}()
+	})
 
 	var ts message.Transaction
 	select {
@@ -859,15 +857,13 @@ http_server:
 	require.NoError(t, ts.Ack(tCtx, nil))
 	wg.Wait()
 
-	wg.Add(1)
-	go func() {
+	wg.Go(func() {
 		if closeErr := client.WriteMessage(
 			websocket.BinaryMessage, []byte("hello world 2"),
 		); closeErr != nil {
 			t.Error(closeErr)
 		}
-		wg.Done()
-	}()
+	})
 
 	select {
 	case ts = <-h.TransactionChan():
@@ -1013,10 +1009,7 @@ http_server:
 	input := `{"foo":"test message","field1":"bar"}`
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
+	wg.Go(func() {
 		req, err := http.NewRequest(http.MethodPost, server.URL+"/testpost", bytes.NewBufferString(input))
 		if err != nil {
 			t.Error(err)
@@ -1051,7 +1044,7 @@ http_server:
 		if exp, act := "", res.Header.Get("Language"); exp != act {
 			t.Errorf("Wrong sync response header: %v != %v", act, exp)
 		}
-	}()
+	})
 
 	var ts message.Transaction
 	select {
@@ -1169,10 +1162,7 @@ http_server:
 	}
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
+	wg.Go(func() {
 		hdr, body, err := createMultipart(input, "application/octet-stream")
 		require.NoError(t, err)
 
@@ -1183,7 +1173,7 @@ http_server:
 		act, err := readMultipart(res)
 		require.NoError(t, err)
 		assert.Equal(t, output, act)
-	}()
+	})
 
 	var ts message.Transaction
 	select {
@@ -1240,10 +1230,7 @@ http_server:
 	input := `{"foo":"test message","field1":"bar"}`
 
 	wg := sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-
+	wg.Go(func() {
 		res, err := http.Post(
 			server.URL+"/testpost",
 			"application/octet-stream",
@@ -1287,7 +1274,7 @@ http_server:
 		if exp, act := "bar", res.Header.Get("foo"); exp != act {
 			t.Errorf("Wrong sync response header: %v != %v", act, exp)
 		}
-	}()
+	})
 
 	// Non errored message
 	var ts message.Transaction
@@ -1367,4 +1354,123 @@ http_server:
 
 	assert.Equal(t, "200 OK", resp.Status)
 	assert.Equal(t, "foo", resp.Header.Get("Access-Control-Allow-Origin"))
+}
+
+// TestHTTPServerReload tests that the server can be closed and recreated on the same port
+// without getting stuck in a "not ready" state. This simulates config reload behavior.
+func TestHTTPServerReload(t *testing.T) {
+	tCtx, done := context.WithTimeout(t.Context(), time.Second*30)
+	defer done()
+
+	t.Parallel()
+
+	// Both server instances bind the same free port, so the second one tests the reload.
+	freePort := getFreePort(t)
+
+	// First server instance
+	mgr1, err := manager.New(manager.ResourceConfig{})
+	require.NoError(t, err)
+
+	conf1 := parseYAMLInputConf(t, `
+http_server:
+  address: "127.0.0.1:%v"
+  path: /testpost
+  tcp:
+    reuse_port: true
+`, freePort)
+
+	h1, err := mgr1.NewInput(conf1)
+	require.NoError(t, err)
+
+	// Start consuming (which binds the port)
+	h1.TriggerStartConsuming()
+
+	// Give server time to start listening
+	time.Sleep(100 * time.Millisecond)
+
+	// Send request to first server (in goroutine to avoid blocking)
+	go func() {
+		res, err := http.Post(
+			fmt.Sprintf("http://127.0.0.1:%v/testpost", freePort),
+			"application/octet-stream",
+			bytes.NewBufferString("test message 1"),
+		)
+		if err != nil {
+			t.Logf("Failed to send first request: %v", err)
+			return
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			t.Logf("First request returned status: %d", res.StatusCode)
+		}
+	}()
+
+	// Consume the message to unblock the request
+	select {
+	case ts := <-h1.TransactionChan():
+		require.NoError(t, transaction.SetAsResponse(ts.Payload))
+		require.NoError(t, ts.Ack(tCtx, nil))
+	case <-time.After(5 * time.Second):
+		t.Fatal("Timeout waiting for first message")
+	}
+
+	// Close first server (simulating reload)
+	closeCtx, closeDone := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeDone()
+	h1.TriggerStopConsuming()
+	require.NoError(t, h1.WaitForClose(closeCtx))
+
+	// Small delay to ensure port is fully released
+	time.Sleep(100 * time.Millisecond)
+
+	// Create second server instance on the same address (simulating reload)
+	mgr2, err := manager.New(manager.ResourceConfig{})
+	require.NoError(t, err)
+
+	conf2 := parseYAMLInputConf(t, `
+http_server:
+  address: "127.0.0.1:%v"
+  path: /testpost
+  tcp:
+    reuse_port: true
+`, freePort)
+
+	h2, err := mgr2.NewInput(conf2)
+	require.NoError(t, err, "Failed to create second http_server on same port - this is the bug we're fixing")
+
+	// Start consuming (which should successfully bind to the same port)
+	h2.TriggerStartConsuming()
+
+	// Give server time to start listening
+	time.Sleep(100 * time.Millisecond)
+
+	// Send request to second server to verify it's working (in goroutine to avoid blocking)
+	go func() {
+		res, err := http.Post(
+			fmt.Sprintf("http://127.0.0.1:%v/testpost", freePort),
+			"application/octet-stream",
+			bytes.NewBufferString("test message 2"),
+		)
+		if err != nil {
+			t.Logf("Failed to send second request: %v", err)
+			return
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			t.Logf("Second request returned status: %d", res.StatusCode)
+		}
+	}()
+
+	// Consume the message to unblock the request
+	select {
+	case ts := <-h2.TransactionChan():
+		require.NoError(t, transaction.SetAsResponse(ts.Payload))
+		require.NoError(t, ts.Ack(tCtx, nil))
+	case <-time.After(5 * time.Second):
+		t.Fatal("Timeout waiting for second message")
+	}
+
+	// Clean up
+	h2.TriggerStopConsuming()
+	require.NoError(t, h2.WaitForClose(tCtx))
 }

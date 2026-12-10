@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package batcher
 
@@ -9,6 +9,7 @@ import (
 
 	"github.com/Jeffail/shutdown"
 
+	"github.com/redpanda-data/benthos/v4/internal/batch"
 	"github.com/redpanda-data/benthos/v4/internal/batch/policy"
 	"github.com/redpanda-data/benthos/v4/internal/component"
 	"github.com/redpanda-data/benthos/v4/internal/component/input"
@@ -66,10 +67,43 @@ func (m *Impl) loop() {
 	pendingTrans := []*transaction.Tracked{}
 	pendingAcks := sync.WaitGroup{}
 
+	// resolvePending acknowledges every accumulated transaction with the given
+	// result and clears the slice. Used when a flush yields no batch to send, so
+	// those transactions are resolved immediately rather than lingering and
+	// inheriting a future batch's result.
+	resolvePending := func(ackErr error) {
+		for _, t := range pendingTrans {
+			if err := t.Ack(closeNowCtx, ackErr); err != nil {
+				break
+			}
+		}
+		pendingTrans = nil
+	}
+
 	flushBatchFn := func() {
-		sendMsg := m.batcher.Flush(closeNowCtx)
-		if sendMsg == nil {
+		sendMsg, err := m.batcher.Flush(closeNowCtx)
+		if err != nil {
+			// The batching processors failed and the batch has been dropped.
+			// Nack the accumulated transactions so the source can retry them.
+			resolvePending(err)
 			return
+		}
+		if sendMsg == nil {
+			// No batch produced (the policy was empty or every message was
+			// intentionally filtered away); the data was consumed successfully.
+			resolvePending(nil)
+			return
+		}
+		if m.batcher.Strict() {
+			// Under strict error handling a failed message is rejected by the
+			// output. When the batch processors have combined or removed
+			// messages that rejection could not be attributed to its source,
+			// so the whole batch is rejected here, see UnattributableFailure.
+			if err := transaction.UnattributableFailure(sendMsg, pendingTrans); err != nil {
+				m.log.Error("Batch holds failed messages that can no longer be attributed to their source, the batch has been dropped: %v\n", err)
+				resolvePending(err)
+				return
+			}
 		}
 
 		resChan := make(chan error)
@@ -133,7 +167,28 @@ func (m *Impl) loop() {
 				return
 			}
 
-			trackedTran := transaction.NewTracked(tran.Payload, tran.Ack)
+			payload, ackFn := tran.Payload, tran.Ack
+			if m.batcher.Strict() {
+				// Under strict error handling a message that has already
+				// failed a processing step, as within the processors of a
+				// child input, cannot be recovered further on. It is rejected
+				// here, individually, rather than joining a batch: once batch
+				// processors have combined messages a rejection can no longer
+				// be attributed to the transactions it came from.
+				if rejection := batch.RejectFailedMessages(payload); rejection != nil {
+					m.log.Warn("%s", rejection.LogMessage("ahead of input batching"))
+					if len(rejection.Forward) == 0 {
+						_ = rejection.Ack(closeNowCtx, tran.Ack, nil)
+						continue
+					}
+					payload = rejection.Forward
+					ackFn = func(ctx context.Context, werr error) error {
+						return rejection.Ack(ctx, tran.Ack, werr)
+					}
+				}
+			}
+
+			trackedTran := transaction.NewTracked(payload, ackFn)
 			_ = trackedTran.Message().Iter(func(i int, p *message.Part) error {
 				if m.batcher.Add(p) {
 					flushBatch = true

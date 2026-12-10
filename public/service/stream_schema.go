@@ -16,6 +16,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/internal/docs"
 	"github.com/redpanda-data/benthos/v4/internal/filepath/ifs"
 	"github.com/redpanda-data/benthos/v4/internal/jsonschema"
+	"github.com/redpanda-data/benthos/v4/internal/manager"
 	"github.com/redpanda-data/benthos/v4/internal/stream"
 	"github.com/redpanda-data/benthos/v4/internal/template"
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
@@ -29,13 +30,19 @@ type ConfigSchema struct {
 	fields             docs.FieldSpecs
 	env                *Environment
 	version, dateBuilt string
+	docsAttributes     []string
+	// docsFormat is the format of the doc strings, "markdown" for a schema
+	// read from MarshalJSONV0Markdown output; empty means asciidoc.
+	docsFormat string
 }
 
 // FullConfigSchema returns a config schema containing all the standard config
 // fields and all plugin definitions from the environment.
 func (e *Environment) FullConfigSchema(version, dateBuilt string) *ConfigSchema {
+	fields := config.Spec()
+	fields = append(fields, manager.CustomResourceSpecs(e.internal)...)
 	return &ConfigSchema{
-		fields:    config.Spec(),
+		fields:    fields,
 		env:       e,
 		version:   version,
 		dateBuilt: dateBuilt,
@@ -178,10 +185,11 @@ func ConfigSchemaFromJSONV0(jBytes []byte) (*ConfigSchema, error) {
 		return nil, err
 	}
 	return &ConfigSchema{
-		version:   tmpSchema.Version,
-		dateBuilt: tmpSchema.Date,
-		fields:    tmpSchema.Config,
-		env:       emptyEnvironment,
+		version:    tmpSchema.Version,
+		dateBuilt:  tmpSchema.Date,
+		fields:     tmpSchema.Config,
+		env:        emptyEnvironment,
+		docsFormat: tmpSchema.DocsFormat,
 	}, nil
 }
 
@@ -189,6 +197,10 @@ func ConfigSchemaFromJSONV0(jBytes []byte) (*ConfigSchema, error) {
 // config and plugin ecosystem schema such that other applications can
 // potentially execute their own linting and generation tools with it.
 func (s *ConfigSchema) MarshalJSONV0() ([]byte, error) {
+	return json.Marshal(s.fullSchema())
+}
+
+func (s *ConfigSchema) fullSchema() schema.Full {
 	bEnv := s.env.getBloblangParserEnv()
 
 	var functionDocs []query.FunctionSpec
@@ -204,6 +216,7 @@ func (s *ConfigSchema) MarshalJSONV0() ([]byte, error) {
 	iSchema := schema.Full{
 		Version:           s.version,
 		Date:              s.dateBuilt,
+		DocsFormat:        s.docsFormatOrDefault(),
 		Config:            s.fields,
 		Buffers:           s.env.internal.BufferDocs(),
 		Caches:            s.env.internal.CacheDocs(),
@@ -217,8 +230,7 @@ func (s *ConfigSchema) MarshalJSONV0() ([]byte, error) {
 		BloblangFunctions: functionDocs,
 		BloblangMethods:   methodDocs,
 	}
-
-	return json.Marshal(iSchema)
+	return iSchema
 }
 
 // MarshalJSONSchema attempts to marshal a JSON Schema definition containing the
@@ -264,6 +276,7 @@ func (s *ConfigSchema) Fields(fs ...*ConfigField) *ConfigSchema {
 type rawMessageSchema struct {
 	Version           string            `json:"version"`
 	Date              string            `json:"date"`
+	DocsFormat        string            `json:"docs_format"`
 	Config            docs.FieldSpecs   `json:"config,omitempty"`
 	Buffers           []json.RawMessage `json:"buffers,omitempty"`
 	Caches            []json.RawMessage `json:"caches,omitempty"`
@@ -308,7 +321,7 @@ func expandBloblEnvWithSchema(schema *rawMessageSchema, bEnv *bloblang.Environme
 			continue
 		}
 		if err = bEnv.RegisterFunctionV2(name, pluginSpec, func(args *bloblang.ParsedParams) (bloblang.Function, error) {
-			return func() (interface{}, error) {
+			return func() (any, error) {
 				return nil, fmt.Errorf("function %v not enabled", name)
 			}, nil
 		}); err != nil {
@@ -327,7 +340,7 @@ func expandBloblEnvWithSchema(schema *rawMessageSchema, bEnv *bloblang.Environme
 			continue
 		}
 		if err = bEnv.RegisterMethodV2(name, pluginSpec, func(args *bloblang.ParsedParams) (bloblang.Method, error) {
-			return func(v interface{}) (interface{}, error) {
+			return func(v any) (any, error) {
 				return nil, fmt.Errorf("method %v not enabled", name)
 			}, nil
 		}); err != nil {

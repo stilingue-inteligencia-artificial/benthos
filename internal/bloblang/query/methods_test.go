@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package query
 
@@ -141,6 +141,99 @@ func TestMethods(t *testing.T) {
 			output: []byte(`doc:
     foo: bar
 `),
+		},
+		"check parse_logfmt basic": {
+			input: methods(
+				literalFn(`level=info msg="hello world" dur=1.5s`),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"level": "info",
+				"msg":   "hello world",
+				"dur":   "1.5s",
+			},
+		},
+		"check parse_logfmt empty input": {
+			input: methods(
+				literalFn(""),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{},
+		},
+		"check parse_logfmt key without value": {
+			input: methods(
+				literalFn("debug key=val"),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"debug": true,
+				"key":   "val",
+			},
+		},
+		"check parse_logfmt key with empty value": {
+			input: methods(
+				literalFn("key="),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"key": "",
+			},
+		},
+		"check parse_logfmt escaped quotes in value": {
+			input: methods(
+				literalFn(`msg="say \"hello\"" level=info`),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"msg":   `say "hello"`,
+				"level": "info",
+			},
+		},
+		"check parse_logfmt escape sequences": {
+			input: methods(
+				literalFn(`msg="line1\nline2\ttab"`),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"msg": "line1\nline2\ttab",
+			},
+		},
+		"check parse_logfmt multiple spaces": {
+			input: methods(
+				literalFn("  a=1   b=2  "),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"a": "1",
+				"b": "2",
+			},
+		},
+		"check parse_logfmt tab delimiters": {
+			input: methods(
+				literalFn("a=1\tb=2"),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"a": "1",
+				"b": "2",
+			},
+		},
+		"check parse_logfmt bare equals skipped": {
+			input: methods(
+				literalFn("=bad foo=bar"),
+				method("parse_logfmt"),
+			),
+			output: map[string]any{
+				"bad": true,
+				"foo": "bar",
+			},
+		},
+		"check parse_logfmt unterminated quote": {
+			input: methods(
+				literalFn(`msg="unterminated`),
+				method("parse_logfmt"),
+			),
+			err: `string literal: logfmt: unterminated quoted value for key "msg"`,
 		},
 		"check parse csv 1": {
 			input: methods(
@@ -701,6 +794,40 @@ func TestMethods(t *testing.T) {
 			},
 			output: "foo & bar",
 		},
+		"check url escape path": {
+			input: methods(
+				literalFn("foo & bar"),
+				method("escape_url_path"),
+			),
+			output: "foo%20&%20bar",
+		},
+		"check url escape path bytes": {
+			input: methods(
+				function("content"),
+				method("escape_url_path"),
+			),
+			messages: []easyMsg{
+				{content: `foo & bar`},
+			},
+			output: "foo%20&%20bar",
+		},
+		"check url unescape path": {
+			input: methods(
+				literalFn("foo%20&%20bar"),
+				method("unescape_url_path"),
+			),
+			output: "foo & bar",
+		},
+		"check url unescape path bytes": {
+			input: methods(
+				function("content"),
+				method("unescape_url_path"),
+			),
+			messages: []easyMsg{
+				{content: `foo%20&%20bar`},
+			},
+			output: "foo & bar",
+		},
 		"check flatten": {
 			input: methods(
 				function("json"),
@@ -818,6 +945,22 @@ func TestMethods(t *testing.T) {
 				method("encode", "hex"),
 			),
 			output: `fd5d5ed60b96e820ebaace4fed962a401adefd3e89c51a374f0bb7f49ed02892af8bc8591628dcbc8b5f065df6bb06588cba95d488c1c8b88faa7cbe08e4558d`,
+		},
+		"check sha3_256 hash": {
+			input: methods(
+				literalFn("hello world"),
+				method("hash", "sha3_256"),
+				method("encode", "hex"),
+			),
+			output: `644bcc7e564373040999aac89e7622f3ca71fba1d972fd94a31c3bfbf24e3938`,
+		},
+		"check sha3_512 hash": {
+			input: methods(
+				literalFn("hello world"),
+				method("hash", "sha3_512"),
+				method("encode", "hex"),
+			),
+			output: `840006653e9ac9e95117a15c915caab81662918e925de9e004f774ff82d7079a40d4d27b1b372657c61d46d470304c88c788b3a4527ad074d1dccbee5dbaa99a`,
 		},
 		"check xxhash64 hash": {
 			input: methods(
@@ -1168,6 +1311,13 @@ func TestMethods(t *testing.T) {
 			),
 			output: []any{"foo", "bar", "baz"},
 		},
+		"check split empty as null": {
+			input: methods(
+				literalFn("foo,,baz"),
+				method("split", ",", true),
+			),
+			output: []any{"foo", nil, "baz"},
+		},
 		"check split bytes": {
 			input: methods(
 				function("content"),
@@ -1177,6 +1327,16 @@ func TestMethods(t *testing.T) {
 				{content: `foo,bar,baz,`},
 			},
 			output: []any{[]byte("foo"), []byte("bar"), []byte("baz"), []byte("")},
+		},
+		"check split bytes empty as null": {
+			input: methods(
+				function("content"),
+				method("split", ",", true),
+			),
+			messages: []easyMsg{
+				{content: `foo,,baz,`},
+			},
+			output: []any{[]byte("foo"), nil, []byte("baz"), nil},
 		},
 		"check slice": {
 			input: methods(
@@ -2105,7 +2265,6 @@ func TestMethods(t *testing.T) {
 	}
 
 	for name, test := range tests {
-		test := test
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -2120,7 +2279,7 @@ func TestMethods(t *testing.T) {
 				msg = append(msg, part)
 			}
 
-			for i := 0; i < 10; i++ {
+			for range 10 {
 				res, err := test.input.Exec(FunctionContext{
 					Maps:     map[string]Function{},
 					Index:    test.index,
@@ -2199,7 +2358,6 @@ func TestMethodTargets(t *testing.T) {
 	}
 
 	for name, test := range tests {
-		test := test
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -2226,4 +2384,14 @@ func TestMethodNoArgsTargets(t *testing.T) {
 		})
 		assert.Contains(t, targets, exp, "method: %v", k)
 	}
+}
+
+func TestMethodParseURLErrorRedactsCredentials(t *testing.T) {
+	fn, err := InitMethodHelper("parse_url", NewLiteralFunction("", "postgres://user:S3cretPass@host/%zz?password=S3cretPass"))
+	require.NoError(t, err)
+
+	_, err = fn.Exec(FunctionContext{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid URL escape")
+	assert.NotContains(t, err.Error(), "S3cretPass")
 }

@@ -28,7 +28,9 @@ func init() {
 			Description(`
 This allows you to group messages using arbitrary fields within their content or metadata, process them individually, and send them to unique locations as per their group.
 
-The functionality of this processor depends on being applied across messages that are batched. You can find out more about batching xref:configuration:batching.adoc[in this doc].`).
+The functionality of this processor depends on being applied across messages that are batched. You can find out more about batching xref:configuration:batching.adoc[in this doc].
+
+To further divide each group into individual messages, follow this processor with a `+"xref:components:processors/split.adoc[`split` processor]"+`.`).
 			Footnotes(`
 == Examples
 
@@ -46,10 +48,10 @@ pipeline:
 output:
   aws_s3:
     bucket: TODO
-    path: docs/${! meta("kafka_key") }/${! count("files") }-${! timestamp_unix_nano() }.tar.gz
+    path: docs/${! meta("kafka_key") }/${! counter() }-${! timestamp_unix_nano() }.tar.gz
 `+"```"+``).
 			Field(service.NewInterpolatedStringField(gbvpFieldValue).
-				Description("The interpolated string to group based on.").
+				Description(`The interpolated string to group based on.`).
 				Examples("${! meta(\"kafka_key\") }", "${! json(\"foo.bar\") }-${! meta(\"baz\") }")),
 		func(conf *service.ParsedConfig, res *service.Resources) (service.BatchProcessor, error) {
 			valueStr, err := conf.FieldString(gbvpFieldValue)

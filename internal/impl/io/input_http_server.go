@@ -1,3 +1,5 @@
+//go:build !wasm
+
 // Copyright 2025 Redpanda Data, Inc.
 
 package io
@@ -39,6 +41,7 @@ import (
 	"github.com/redpanda-data/benthos/v4/internal/tracing"
 	"github.com/redpanda-data/benthos/v4/internal/transaction"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/netutil"
 )
 
 const (
@@ -74,6 +77,7 @@ type hsiConfig struct {
 	KeyFile            string
 	CORS               httpserver.CORSConfig
 	Response           hsiResponseConfig
+	ListenerConfig     netutil.ListenerConfig
 }
 
 type hsiResponseConfig struct {
@@ -130,6 +134,9 @@ func hsiConfigFromParsed(pConf *service.ParsedConfig) (conf hsiConfig, err error
 	if conf.Response, err = hsiResponseConfigFromParsed(pConf.Namespace(hsiFieldResponse)); err != nil {
 		return
 	}
+	if conf.ListenerConfig, err = netutil.ListenerConfigFromParsed(pConf.Namespace("tcp")); err != nil {
+		return
+	}
 	return
 }
 
@@ -165,7 +172,9 @@ func hsiSpec() *service.ConfigSpec {
 		Categories("Network").
 		Summary(`Receive messages POSTed over HTTP(S). HTTP 2.0 is supported when using TLS, which is enabled when key and cert files are specified.`).
 		Description(`
+ifndef::env-cloud[]
 If the `+"`address`"+` config field is left blank the xref:components:http/about.adoc[service-wide HTTP server] will be used.
+endif::[]
 
 The field `+"`rate_limit`"+` allows you to specify an optional `+"xref:components:rate_limits/about.adoc[`rate_limit` resource]"+`, which will be applied to each HTTP request made and each websocket payload received.
 
@@ -270,6 +279,9 @@ You can access these metadata fields using xref:configuration:interpolation.adoc
 			).
 				Description("Customize messages returned via xref:guides:sync_responses.adoc[synchronous responses].").
 				Advanced(),
+			netutil.ListenerConfigSpec().
+				Description("TCP listener configuration for the HTTP server. Only valid with a custom `address`.").Version("4.78.0").
+				Advanced(),
 		).
 		Example(
 			"Path Switching",
@@ -354,8 +366,9 @@ type httpServerInput struct {
 	log  log.Modular
 	mgr  bundle.NewManagement
 
-	mux    *mux.Router
-	server *http.Server
+	mux      *mux.Router
+	server   *http.Server
+	listener net.Listener
 
 	handlerWG    sync.WaitGroup
 	transactions chan message.Transaction
@@ -371,6 +384,7 @@ type httpServerInput struct {
 func newHTTPServerInput(conf hsiConfig, mgr bundle.NewManagement) (input.Streamed, error) {
 	var gMux *mux.Router
 	var server *http.Server
+	var listener net.Listener
 
 	var err error
 	if conf.Address != "" {
@@ -378,6 +392,17 @@ func newHTTPServerInput(conf hsiConfig, mgr bundle.NewManagement) (input.Streame
 		server = &http.Server{Addr: conf.Address}
 		if server.Handler, err = conf.CORS.WrapHandler(gMux); err != nil {
 			return nil, fmt.Errorf("bad CORS configuration: %w", err)
+		}
+
+		// Create listener synchronously to ensure port binding succeeds before returning
+		var lc net.ListenConfig
+		if err := netutil.DecorateListenerConfig(&lc, conf.ListenerConfig); err != nil {
+			return nil, fmt.Errorf("failed to configure listener: %w", err)
+		}
+
+		listener, err = lc.Listen(context.Background(), "tcp", conf.Address)
+		if err != nil {
+			return nil, fmt.Errorf("failed to bind to address %s: %w", conf.Address, err)
 		}
 	}
 
@@ -389,6 +414,7 @@ func newHTTPServerInput(conf hsiConfig, mgr bundle.NewManagement) (input.Streame
 		mgr:          mgr,
 		mux:          gMux,
 		server:       server,
+		listener:     listener,
 		transactions: make(chan message.Transaction),
 
 		mLatency:  mgr.Metrics().GetTimer("input_latency_ns"),
@@ -612,7 +638,7 @@ func (h *httpServerInput) postHandler(w http.ResponseWriter, r *http.Request) {
 
 	var svcBatch service.MessageBatch
 	for _, resMsg := range store.Get() {
-		for i := 0; i < len(resMsg); i++ {
+		for i := range resMsg {
 			svcBatch = append(svcBatch, service.NewInternalMessage(resMsg[i]))
 		}
 	}
@@ -842,6 +868,8 @@ func (h *httpServerInput) loop() {
 			if err := h.server.Shutdown(context.Background()); err != nil {
 				h.log.Error("Failed to gracefully terminate http_server: %v\n", err)
 			}
+			h.server = nil
+			h.listener = nil
 		} else {
 			// We are using the service-wide HTTP server. In order to prevent
 			// situations where a slow shutdown results in serving an abundance
@@ -876,24 +904,32 @@ func (h *httpServerInput) loop() {
 
 	if h.server != nil {
 		go func() {
+			listener := h.listener
 			if h.conf.KeyFile != "" || h.conf.CertFile != "" {
 				h.log.Info(
 					"Receiving HTTPS messages at: https://%s\n",
 					h.conf.Address+h.conf.Path,
 				)
-				if err := h.server.ListenAndServeTLS(
-					h.conf.CertFile, h.conf.KeyFile,
-				); err != http.ErrServerClosed {
-					h.log.Error("Server error: %v\n", err)
+				// Wrap listener with TLS
+				cert, err := tls.LoadX509KeyPair(h.conf.CertFile, h.conf.KeyFile)
+				if err != nil {
+					h.log.Error("Failed to load TLS certificates: %v\n", err)
+					return
 				}
+				tlsConfig := &tls.Config{
+					Certificates: []tls.Certificate{cert},
+				}
+				listener = tls.NewListener(listener, tlsConfig)
 			} else {
 				h.log.Info(
 					"Receiving HTTP messages at: http://%s\n",
 					h.conf.Address+h.conf.Path,
 				)
-				if err := h.server.ListenAndServe(); err != http.ErrServerClosed {
-					h.log.Error("Server error: %v\n", err)
-				}
+			}
+
+			// Use Serve with pre-bound listener
+			if err := h.server.Serve(listener); err != http.ErrServerClosed {
+				h.log.Error("Server error: %v\n", err)
 			}
 		}()
 	}

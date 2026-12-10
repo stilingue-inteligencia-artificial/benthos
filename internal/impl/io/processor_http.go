@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package io
 
@@ -9,6 +9,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/internal/httpclient"
 	"github.com/redpanda-data/benthos/v4/public/service"
+	"github.com/redpanda-data/benthos/v4/public/utils/redact"
 )
 
 func httpProcSpec() *service.ConfigSpec {
@@ -26,6 +27,8 @@ In order to map or encode the payload to a specific request body, and map the re
 == Response codes
 
 Redpanda Connect considers any response code between 200 and 299 inclusive to indicate a successful response, you can add more success status codes with the field `+"`successful_on`"+`.
+
+By default, the processor follows redirect responses with the codes 301, 302, 303, 307, and 308 that include a `+"`Location`"+` header. It does not follow other response codes between 300 and 399, such as 300 or 304. It treats them as failed requests and retries them, unless their codes are listed in `+"`successful_on`"+`, `+"`backoff_on`"+`, or `+"`drop_on`"+`. If you set `+"<<follow_redirects,`follow_redirects`>>"+` to `+"`false`"+`, the processor does not follow any redirect. Instead, it treats any response code between 300 and 399 as successful, unless the code is listed in `+"`backoff_on`"+` or `+"`drop_on`"+`.
 
 When a request returns a response code within the `+"`backoff_on`"+` field it will be retried after increasing intervals.
 
@@ -58,8 +61,10 @@ pipeline:
 `,
 		).
 		Field(httpclient.ConfigField("POST", false,
-			service.NewBoolField("batch_as_multipart").Description("Send message batches as a single request using https://www.w3.org/Protocols/rfc1341/7_2_Multipart.html[RFC1341^].").Advanced().Default(false),
-			service.NewBoolField("parallel").Description("When processing batched messages, whether to send messages of the batch in parallel, otherwise they are sent serially.").Default(false)),
+			service.NewBoolField("batch_as_multipart").Description(`When set to `+"`"+`true`+"`"+`, sends all messages in a batch as a single request using https://www.w3.org/Protocols/rfc1341/7_2_Multipart.html[RFC1341^].
+
+When set to `+"`"+`false`+"`"+`, sends messages in a batch as individual requests.`).Advanced().Default(false),
+			service.NewBoolField("parallel").Description("When processing batched messages, this field determines whether messages in the batch are sent in parallel. If set to `false`, messages are sent serially.").Default(false)),
 		)
 }
 
@@ -72,10 +77,10 @@ func init() {
 }
 
 type httpProc struct {
+	rawURL      string
 	client      *httpclient.Client
 	asMultipart bool
 	parallel    bool
-	rawURL      string
 	log         *service.Logger
 }
 
@@ -98,7 +103,7 @@ func newHTTPProcFromParsed(conf *service.ParsedConfig, mgr *service.Resources) (
 	rawURL, _ := conf.FieldString("url")
 
 	g := &httpProc{
-		rawURL:      rawURL,
+		rawURL:      redact.String(rawURL),
 		log:         mgr.Logger(),
 		asMultipart: asMultipart,
 		parallel:    parallel,
@@ -114,7 +119,7 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 
 	if h.asMultipart || len(msg) == 1 {
 		// Easy, just do a single request.
-		resultMsg, err := h.client.Send(context.Background(), msg)
+		resultMsg, err := h.client.Send(ctx, msg)
 		if err != nil {
 			var code int
 			var hErr httpclient.ErrUnexpectedHTTPRes
@@ -127,6 +132,7 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 				if code > 0 {
 					p.MetaSetMut("http_status_code", code)
 				}
+				h.client.ExtractHeaderMeta(p, hErr.Header)
 				p.SetError(err)
 			}
 		} else {
@@ -152,7 +158,7 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 	} else if !h.parallel {
 		for _, p := range msg {
 			tmpMsg := service.MessageBatch{p}
-			result, err := h.client.Send(context.Background(), tmpMsg)
+			result, err := h.client.Send(ctx, tmpMsg)
 			if err != nil {
 				h.log.Errorf("HTTP request to '%v' failed: %v", h.rawURL, err)
 
@@ -161,6 +167,7 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 				if ok := errors.As(err, &hErr); ok {
 					errPart.MetaSetMut("http_status_code", hErr.Code)
 				}
+				h.client.ExtractHeaderMeta(errPart, hErr.Header)
 				errPart.SetError(err)
 				responseMsg = append(responseMsg, errPart)
 			}
@@ -187,11 +194,11 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 		}
 		reqChan, resChan := make(chan int), make(chan error)
 
-		for i := 0; i < len(msg); i++ {
+		for range msg {
 			go func() {
 				for index := range reqChan {
 					tmpMsg := service.MessageBatch{msg[index]}
-					result, err := h.client.Send(context.Background(), tmpMsg)
+					result, err := h.client.Send(ctx, tmpMsg)
 					if err == nil && len(result) != 1 {
 						err = fmt.Errorf("unexpected response size: %v", len(result))
 					}
@@ -207,6 +214,7 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 						if ok := errors.As(err, &hErr); ok {
 							results[index].MetaSetMut("http_status_code", hErr.Code)
 						}
+						h.client.ExtractHeaderMeta(results[index], hErr.Header)
 						results[index].SetError(err)
 					}
 					resChan <- err
@@ -214,11 +222,11 @@ func (h *httpProc) ProcessBatch(ctx context.Context, msg service.MessageBatch) (
 			}()
 		}
 		go func() {
-			for i := 0; i < len(msg); i++ {
+			for i := range msg {
 				reqChan <- i
 			}
 		}()
-		for i := 0; i < len(msg); i++ {
+		for range msg {
 			if err := <-resChan; err != nil {
 				h.log.Errorf("HTTP parallel request to '%v' failed: %v", h.rawURL, err)
 			}

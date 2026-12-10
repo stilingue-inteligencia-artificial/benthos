@@ -1,10 +1,11 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package output
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -53,6 +54,7 @@ type AsyncWriter struct {
 
 	typeStr     string
 	maxInflight int
+	strict      bool
 	writer      AsyncSink
 
 	mgr    component.Observability
@@ -64,14 +66,18 @@ type AsyncWriter struct {
 
 	startOnce     sync.Once
 	shutSig       *shutdown.Signaller
+	reconnectMut  sync.Mutex
 	reconnectedAt time.Time
 }
 
-// NewAsyncWriter creates a Streamed implementation around an AsyncSink.
-func NewAsyncWriter(typeStr string, maxInflight int, w AsyncSink, mgr component.Observability) (Streamed, error) {
+// NewAsyncWriter creates a Streamed implementation around an AsyncSink. When
+// strict is true, messages that arrive already flagged as failed are rejected
+// (nacked) rather than written, on a per-message basis.
+func NewAsyncWriter(typeStr string, maxInflight int, strict bool, w AsyncSink, mgr component.Observability) (Streamed, error) {
 	aWriter := &AsyncWriter{
 		typeStr:       typeStr,
 		maxInflight:   maxInflight,
+		strict:        strict,
 		writer:        w,
 		mgr:           mgr,
 		log:           mgr.Logger(),
@@ -103,6 +109,7 @@ func (w *AsyncWriter) loop() {
 		mSent       = w.stats.GetCounter("output_sent")
 		mBatchSent  = w.stats.GetCounter("output_batch_sent")
 		mError      = w.stats.GetCounter("output_error")
+		mRejected   = w.stats.GetCounter("output_rejected")
 		mLatency    = w.stats.GetTimer("output_latency_ns")
 		mConn       = w.stats.GetCounter("output_connection_up")
 		mFailedConn = w.stats.GetCounter("output_connection_failed")
@@ -223,15 +230,42 @@ func (w *AsyncWriter) loop() {
 				return
 			}
 
-			w.log.Trace("Attempting to write %v messages to '%v'.\n", ts.Payload.Len(), w.typeStr)
-			_, spans := tracing.WithChildSpans(w.tracer, traceName, ts.Payload)
+			payload := ts.Payload
+			ackFn := ts.Ack
 
-			latency, err := w.latencyMeasuringWrite(closeLeisureCtx, ts.Payload)
+			// In strict mode, messages that have already failed a processing step
+			// are rejected (nacked) rather than written, on a per-message basis.
+			if w.strict {
+				if rejection := batch.RejectFailedMessages(payload); rejection != nil {
+					mRejected.Incr(int64(rejection.Rejected))
+					w.log.Warn("%s", rejection.LogMessage(fmt.Sprintf("for output '%v'", w.typeStr)))
+
+					if len(rejection.Forward) == 0 {
+						// Every message failed: nack the whole batch without writing.
+						_ = rejection.Ack(closeLeisureCtx, ts.Ack, nil)
+						continue
+					}
+
+					// Mixed batch: write only the messages that did not fail, and
+					// merge any write failure back into the rejection error.
+					payload = rejection.Forward
+					ackFn = func(ctx context.Context, werr error) error {
+						return rejection.Ack(ctx, ts.Ack, werr)
+					}
+				}
+			}
+
+			w.log.Trace("Attempting to write %v messages to '%v'.\n", payload.Len(), w.typeStr)
+			_, spans := tracing.WithChildSpans(w.tracer, traceName, payload)
+
+			latency, err := w.latencyMeasuringWrite(closeLeisureCtx, payload)
 
 			// If our writer says it is not connected.
 			if errors.Is(err, component.ErrNotConnected) && (!ignoreOutputConnectionErrors() || w.reconnectionTimeout()) {
-				latency, err = connectLoop(ts.Payload)
+				latency, err = connectLoop(payload)
+				w.reconnectMut.Lock()
 				w.reconnectedAt = time.Now()
+				w.reconnectMut.Unlock()
 			} else if err != nil {
 				mError.Incr(1)
 			}
@@ -251,16 +285,16 @@ func (w *AsyncWriter) loop() {
 				}
 			} else {
 				mBatchSent.Incr(1)
-				mSent.Incr(int64(batch.MessageCollapsedCount(ts.Payload)))
+				mSent.Incr(int64(batch.MessageCollapsedCount(payload)))
 				mLatency.Timing(latency)
-				w.log.Trace("Successfully wrote %v messages to '%v'.\n", ts.Payload.Len(), w.typeStr)
+				w.log.Trace("Successfully wrote %v messages to '%v'.\n", payload.Len(), w.typeStr)
 			}
 
 			for _, s := range spans {
 				s.Finish()
 			}
 
-			_ = ts.Ack(closeLeisureCtx, err)
+			_ = ackFn(closeLeisureCtx, err)
 		}
 	}
 
@@ -271,6 +305,9 @@ func (w *AsyncWriter) loop() {
 }
 
 func (w *AsyncWriter) reconnectionTimeout() bool {
+	w.reconnectMut.Lock()
+	defer w.reconnectMut.Unlock()
+
 	reconnectTimeout := os.Getenv("BENTHOS_RECONNECT_TIMEOUT")
 	if reconnectTimeout == "" {
 		reconnectTimeout = "5m"

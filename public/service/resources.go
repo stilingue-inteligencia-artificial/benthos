@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"io/fs"
+	"net/http"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -90,11 +91,26 @@ func (r *Resources) EngineVersion() string {
 	return r.mgr.EngineVersion()
 }
 
-// Label returns a label that identifies the component instantiation. This could
-// be an explicit label set in config, or is otherwise a generated label based
-// on the position of the component within a config.
+// Label returns a label that identifies the component instantiation. This is
+// usually the label defined via config and should be added to any exported
+// observability data.
 func (r *Resources) Label() string {
 	return r.mgr.Label()
+}
+
+// Path returns the path of the component being instantiated within the config,
+// or an empty slice when not applicable. This should be added to any exported
+// observability data.
+func (r *Resources) Path() []string {
+	return r.mgr.Path()
+}
+
+// StreamID returns the identifier of the stream this component belongs to or
+// an empty string when running outside streams mode. In streams mode each
+// stream gets a unique identifier (typically the config file name) that can be
+// used to scope per-stream state in process-global stores like GetOrSetGeneric.
+func (r *Resources) StreamID() string {
+	return r.mgr.StreamID()
 }
 
 // Logger returns a logger preset with context about the component the resources
@@ -106,6 +122,23 @@ func (r *Resources) Logger() *Logger {
 // Metrics returns a mechanism for creating custom metrics.
 func (r *Resources) Metrics() *Metrics {
 	return newReverseAirGapMetrics(r.mgr.Metrics())
+}
+
+// RegisterEndpoint registers a handler under a path on the service-wide HTTP
+// server, the server configured by the `http` section of a config. The
+// description is shown by the `/endpoints` endpoint. The handler is wrapped
+// with the basic auth settings of the `http` config section and is also served
+// under its `root_path`. In streams mode with `--prefix-stream-endpoints`, a
+// path registered from the resources of a stream is prefixed with that
+// stream's ID. Registering a path a second time replaces the handler.
+//
+// The server starts listening as soon as it is created, so a handler
+// registered from a component constructor or a CLI hook such as
+// CLIOptOnConfigParse serves requests from the moment it is registered. When
+// the `http` section disables the server the endpoint is registered but never
+// served.
+func (r *Resources) RegisterEndpoint(path, desc string, h http.HandlerFunc) {
+	r.mgr.RegisterEndpoint(path, desc, h)
 }
 
 // OtelTracer returns an open telemetry tracer provider that can be used to
@@ -281,6 +314,26 @@ func (r *Resources) HasProcessor(name string) bool {
 	return r.mgr.ProbeProcessor(name)
 }
 
+// AccessCustomResource calls fn with the custom resource registered under the
+// given type name and label. The value passed to fn is the one returned by the
+// CustomResourceConstructor during registration. Returns an error if no such resource
+// exists.
+func (r *Resources) AccessCustomResource(ctx context.Context, typeName, label string, fn func(any)) error {
+	v, ok := r.mgr.GetCustomResource(typeName, label)
+	if !ok {
+		return manager.ErrResourceNotFound(label)
+	}
+	fn(v)
+	return nil
+}
+
+// HasCustomResource returns true if a custom resource with the given type name
+// and label has been registered. Custom resources are distinct from built-in
+// resource types such as caches, inputs, and rate limits.
+func (r *Resources) HasCustomResource(typeName, label string) bool {
+	return r.mgr.ProbeCustomResource(typeName, label)
+}
+
 // GetGeneric queries the resources for a generic key value, potentially set by
 // another plugin or instantiation of this plugin.
 func (r *Resources) GetGeneric(key any) (any, bool) {
@@ -306,6 +359,16 @@ func (r *Resources) SetGeneric(key, value any) {
 	r.mgr.SetGeneric(key, value)
 }
 
+// ConnectionTest attempts to run connectivity tests for all resources that
+// support them, and returns the results.
+func (r *Resources) ConnectionTest(ctx context.Context) ([]*ConnectionTestResult, error) {
+	results, err := r.mgr.ConnectionTest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return connectionTestResultsFromInternal(results), nil
+}
+
 //------------------------------------------------------------------------------
 
 type resourcesUnwrapper struct {
@@ -323,13 +386,22 @@ func (r *Resources) XUnwrapper() any {
 
 //------------------------------------------------------------------------------
 
+// IntoPath returns a copy of Resources with the path expanded to include the
+// provided segments. This results in newly constructed managed components being
+// allocated these values for observability purposes.
+func (r *Resources) IntoPath(pathSegments ...string) *Resources {
+	tmpRes := *r
+	tmpRes.mgr = r.mgr.IntoPath(pathSegments...)
+	return &tmpRes
+}
+
 // ManagedBatchOutput takes a BatchOutput implementation and wraps it within a
 // mechanism that automatically manages QOL details such as connect/reconnect
 // looping, max in flight, back pressure, and so on. This is similar to how an
 // output would be executed within a standard Benthos pipeline.
 func (r *Resources) ManagedBatchOutput(typeName string, maxInFlight int, b BatchOutput) (*OwnedOutput, error) {
 	w := newAirGapBatchWriter(r.mgr, b)
-	o, err := output.NewAsyncWriter(typeName, maxInFlight, w, r.mgr)
+	o, err := output.NewAsyncWriter(typeName, maxInFlight, r.mgr.Strict(), w, r.mgr)
 	if err != nil {
 		return nil, err
 	}

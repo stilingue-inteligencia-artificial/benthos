@@ -140,23 +140,18 @@ func resInfoFromConfig(conf *manager.ResourceConfig) resourceFileInfo {
 
 	// New style
 	for _, c := range conf.ResourceInputs {
-		c := c
 		resInfo.inputs[c.Label] = &c
 	}
 	for _, c := range conf.ResourceProcessors {
-		c := c
 		resInfo.processors[c.Label] = &c
 	}
 	for _, c := range conf.ResourceOutputs {
-		c := c
 		resInfo.outputs[c.Label] = &c
 	}
 	for _, c := range conf.ResourceCaches {
-		c := c
 		resInfo.caches[c.Label] = &c
 	}
 	for _, c := range conf.ResourceRateLimits {
-		c := c
 		resInfo.rateLimits[c.Label] = &c
 	}
 
@@ -222,9 +217,8 @@ func (r *Reader) readResource(path string) (conf manager.ResourceConfig, lints [
 		return
 	}
 
-	spec := append(docs.FieldSpecs{
-		test.ConfigSpec(),
-	}, r.specResources...)
+	spec := append(docs.FieldSpecs{}, test.ConfigSpecs()...)
+	spec = append(spec, r.specResources...)
 	if !bytes.HasPrefix(confBytes, []byte("# BENTHOS LINT DISABLE")) {
 		for _, lint := range spec.LintYAML(r.lintCtx(), rawNode) {
 			lints = append(lints, fmt.Sprintf("%v%v", path, lint.Error()))
@@ -262,7 +256,7 @@ func (r *Reader) TriggerResourceUpdate(mgr bundle.NewManagement, strict bool, pa
 
 	lintlog := mgr.Logger()
 	for _, lint := range lints {
-		lintlog.Info(lint)
+		lintlog.Info("%s", lint)
 	}
 	if strict && len(lints) > 0 {
 		mgr.Logger().Error("Rejecting updated resource config due to linter errors, to allow linting errors run Benthos with --chilled")
