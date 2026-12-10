@@ -4,6 +4,8 @@ package io
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/redpanda-data/benthos/v4/internal/httpclient"
 	"github.com/redpanda-data/benthos/v4/public/service"
@@ -29,6 +31,9 @@ It's possible to propagate the response from each HTTP request back to the input
 				Description(`When set to `+"`"+`true`+"`"+`, sends all messages in a batch as a single request using https://www.w3.org/Protocols/rfc1341/7_2_Multipart.html[RFC1341^].
 
 When set to `+"`"+`false`+"`"+`, sends messages in a batch as individual requests.`).
+				Advanced().Default(false),
+			service.NewBoolField("parallel").
+				Description("When processing batched messages and `batch_as_multipart` is false, whether to send messages of the batch in parallel, otherwise they are sent serially.").
 				Advanced().Default(false),
 			service.NewBoolField("propagate_response").
 				Description("Whether to xref:guides:sync_responses.adoc[propagate server responses back] to the input.").
@@ -81,6 +86,7 @@ type httpClientWriter struct {
 	logURL           string
 	propResponse     bool
 	batchAsMultipart bool
+	parallel         bool
 }
 
 func newHTTPClientOutputFromParsed(conf *service.ParsedConfig, mgr *service.Resources) (*httpClientWriter, error) {
@@ -125,12 +131,18 @@ func newHTTPClientOutputFromParsed(conf *service.ParsedConfig, mgr *service.Reso
 		return nil, err
 	}
 
+	parallel, err := conf.FieldBool("parallel")
+	if err != nil {
+		return nil, err
+	}
+
 	return &httpClientWriter{
 		client:           client,
 		log:              mgr.Logger(),
 		logURL:           logURL,
 		propResponse:     propResponse,
 		batchAsMultipart: batchAsMultipart,
+		parallel:         parallel,
 	}, nil
 }
 
@@ -140,12 +152,16 @@ func (h *httpClientWriter) Connect(ctx context.Context) error {
 
 func (h *httpClientWriter) WriteBatch(ctx context.Context, msg service.MessageBatch) error {
 	if len(msg) > 1 && !h.batchAsMultipart {
-		for _, v := range msg {
-			if err := h.WriteBatch(ctx, service.MessageBatch{v}); err != nil {
-				return err
+		if !h.parallel {
+			for _, v := range msg {
+				if err := h.WriteBatch(ctx, service.MessageBatch{v}); err != nil {
+					return err
+				}
 			}
+		} else {
+			// Hard, need to do parallel requests limited by max parallelism.
+			return h.handleParallelRequests(msg)
 		}
-		return nil
 	}
 
 	resultMsg, err := h.client.Send(ctx, msg)
@@ -174,6 +190,62 @@ func (h *httpClientWriter) WriteBatch(ctx context.Context, msg service.MessageBa
 		}
 	}
 	return err
+}
+
+func (h *httpClientWriter) handleParallelRequests(msg service.MessageBatch) error {
+	reqChan, resChan := make(chan int), make(chan error)
+
+	for range msg {
+		go func() {
+			for index := range reqChan {
+				tmpMsg := service.MessageBatch{msg[index]}
+				result, err := h.client.Send(context.Background(), tmpMsg)
+				if err == nil && len(result) != 1 {
+					err = fmt.Errorf("unexpected response size: %v", len(result))
+				}
+				if err == nil {
+					mBytes, _ := result[0].AsBytes()
+					msg[index].SetBytes(mBytes)
+					_ = result[0].MetaWalkMut(func(k string, v any) error {
+						msg[index].MetaSetMut(k, v)
+						return nil
+					})
+				} else {
+					var hErr httpclient.ErrUnexpectedHTTPRes
+					if ok := errors.As(err, &hErr); ok {
+						msg[index].MetaSetMut("http_status_code", hErr.Code)
+					}
+					msg[index].SetError(err)
+				}
+				resChan <- err
+			}
+		}()
+	}
+	go func() {
+		for i := range msg {
+			reqChan <- i
+		}
+	}()
+
+	errored := false
+	for range msg {
+		if err := <-resChan; err != nil {
+			h.log.Errorf("HTTP parallel request to '%v' failed: %v", h.logURL, err)
+			errored = true
+		}
+	}
+
+	close(reqChan)
+
+	if len(msg) < 1 {
+		return fmt.Errorf("HTTP response from '%v' was empty", h.logURL)
+	}
+
+	if errored {
+		return errors.New("one or more HTTP requests failed")
+	}
+
+	return nil
 }
 
 func (h *httpClientWriter) Close(ctx context.Context) error {

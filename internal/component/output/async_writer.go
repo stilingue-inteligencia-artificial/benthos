@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,8 +64,9 @@ type AsyncWriter struct {
 
 	transactions <-chan message.Transaction
 
-	startOnce sync.Once
-	shutSig   *shutdown.Signaller
+	startOnce     sync.Once
+	shutSig       *shutdown.Signaller
+	reconnectedAt time.Time
 }
 
 // NewAsyncWriter creates a Streamed implementation around an AsyncSink. When
@@ -72,16 +74,17 @@ type AsyncWriter struct {
 // (nacked) rather than written, on a per-message basis.
 func NewAsyncWriter(typeStr string, maxInflight int, strict bool, w AsyncSink, mgr component.Observability) (Streamed, error) {
 	aWriter := &AsyncWriter{
-		typeStr:      typeStr,
-		maxInflight:  maxInflight,
-		strict:       strict,
-		writer:       w,
-		mgr:          mgr,
-		log:          mgr.Logger(),
-		stats:        mgr.Metrics(),
-		tracer:       mgr.Tracer(),
-		transactions: nil,
-		shutSig:      shutdown.NewSignaller(),
+		typeStr:       typeStr,
+		maxInflight:   maxInflight,
+		strict:        strict,
+		writer:        w,
+		mgr:           mgr,
+		log:           mgr.Logger(),
+		stats:         mgr.Metrics(),
+		tracer:        mgr.Tracer(),
+		transactions:  nil,
+		shutSig:       shutdown.NewSignaller(),
+		reconnectedAt: time.Now(),
 	}
 	aWriter.connection.Store(component.ConnectionPending(mgr))
 	return aWriter, nil
@@ -138,6 +141,11 @@ func (w *AsyncWriter) loop() {
 				w.connection.Store(component.ConnectionFailing(w.mgr, err))
 				w.log.Error("Failed to connect to %v: %v\n", w.typeStr, err)
 				mFailedConn.Incr(1)
+
+				if ignoreOutputConnectionErrors() {
+					w.log.Warn("Ignoring connection error due to BENTHOS_IGNORE_OUTPUT_CONN_ERRORS\n")
+					return true
+				}
 
 				var nextBoff time.Duration
 
@@ -196,8 +204,12 @@ func (w *AsyncWriter) loop() {
 				w.connection.Store(component.ConnectionActive(w.mgr))
 				mConn.Incr(1)
 				return
-			} else if err != nil {
+			}
+			if err != nil {
 				mError.Incr(1)
+				if err == component.ErrNotConnected && ignoreOutputConnectionErrors() {
+					return
+				}
 			}
 		}
 	}
@@ -248,8 +260,9 @@ func (w *AsyncWriter) loop() {
 			latency, err := w.latencyMeasuringWrite(closeLeisureCtx, payload)
 
 			// If our writer says it is not connected.
-			if errors.Is(err, component.ErrNotConnected) {
+			if errors.Is(err, component.ErrNotConnected) && (!ignoreOutputConnectionErrors() || w.reconnectionTimeout()) {
 				latency, err = connectLoop(payload)
+				w.reconnectedAt = time.Now()
 			} else if err != nil {
 				mError.Incr(1)
 			}
@@ -286,6 +299,20 @@ func (w *AsyncWriter) loop() {
 		go writerLoop()
 	}
 	wg.Wait()
+}
+
+func (w *AsyncWriter) reconnectionTimeout() bool {
+	reconnectTimeout := os.Getenv("BENTHOS_RECONNECT_TIMEOUT")
+	if reconnectTimeout == "" {
+		reconnectTimeout = "5m"
+	}
+
+	dur, err := time.ParseDuration(reconnectTimeout)
+	if err == nil {
+		return time.Now().After(w.reconnectedAt.Add(dur))
+	}
+	w.log.Error("Failed to parse BENTHOS_RECONNECT_TIMEOUT: %v\n", err)
+	return false
 }
 
 // Consume assigns a messages channel for the output to read.
@@ -343,4 +370,8 @@ func sleepWithCancellation(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func ignoreOutputConnectionErrors() bool {
+	return os.Getenv("BENTHOS_IGNORE_OUTPUT_CONN_ERRORS") == "true"
 }
