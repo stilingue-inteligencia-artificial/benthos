@@ -53,6 +53,7 @@ jobs:
     # every fork author as a non-writer and refuse. Gating here keeps that
     # from looking like a failure the contributor caused.
     if: >-
+      github.repository == 'redpanda-data/benthos' &&
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
     # v5.56.1 (2026-10-27): the connect surface reads the internal
